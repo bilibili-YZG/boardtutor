@@ -11,6 +11,10 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Map;
+import android.graphics.Color;
+import android.view.View;
+import android.view.Window;
+import android.webkit.JavascriptInterface;
 
 /**
  * WebView shell for the static boardtutor build.
@@ -31,6 +35,26 @@ public class MainActivity extends Activity {
     private WebView web;
     private ValueCallback<Uri[]> fileCallback;
 
+    /** JS bridge: theme sync + app marker/version for the web layer. */
+    public class Bridge {
+        @JavascriptInterface public String getVersion() {
+            try { return getPackageManager().getPackageInfo(getPackageName(), 0).versionName; }
+            catch (Exception e) { return ""; }
+        }
+        @JavascriptInterface public void setTheme(final boolean dark) {
+            runOnUiThread(() -> {
+                Window w = getWindow();
+                int bar = dark ? Color.parseColor("#17142b") : Color.parseColor("#f4f5fb");
+                w.setStatusBarColor(bar);
+                w.setNavigationBarColor(bar);
+                int flags = w.getDecorView().getSystemUiVisibility();
+                if (dark) flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                else flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                w.getDecorView().setSystemUiVisibility(flags);
+            });
+        }
+    }
+
     @Override protected void onCreate(Bundle b){
         super.onCreate(b);
         if(checkSelfPermission(Manifest.permission.RECORD_AUDIO)!=PackageManager.PERMISSION_GRANTED)
@@ -41,7 +65,12 @@ public class MainActivity extends Activity {
         s.setAllowFileAccess(false); s.setAllowContentAccess(true);
         s.setMediaPlaybackRequiresUserGesture(false);
         s.setLoadWithOverviewMode(true); s.setUseWideViewPort(true);
+        web.addJavascriptInterface(new Bridge(), "MozhiAndroid");
+        web.setBackgroundColor(Color.parseColor("#251B5C"));
         web.setWebViewClient(new WebViewClient(){
+            @Override public void onPageFinished(WebView view, String url){
+                view.evaluateJavascript("window.__MOZHI_APP__=true;", null);
+            }
             @Override public WebResourceResponse shouldInterceptRequest(WebView view, WebResourceRequest request){
                 Uri url = request.getUrl();
                 if(url==null || !ASSET_HOST.equals(url.getHost())) return null;
@@ -54,6 +83,13 @@ public class MainActivity extends Activity {
                 if(fileCallback!=null) fileCallback.onReceiveValue(null);
                 fileCallback=cb;
                 Intent i=p.createIntent(); i.addCategory(Intent.CATEGORY_OPENABLE);
+                String[] types = p.getAcceptTypes();
+                if (types != null && types.length > 0) {
+                    i.setType("*/*");
+                    i.putExtra(Intent.EXTRA_MIME_TYPES, types);
+                }
+                if (p.getMode() == FileChooserParams.MODE_OPEN_MULTIPLE)
+                    i.putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
                 try{ startActivityForResult(i,2); }catch(Exception e){ fileCallback=null; return false; }
                 return true;
             }
@@ -121,5 +157,14 @@ public class MainActivity extends Activity {
             fileCallback.onReceiveValue(uris); fileCallback=null;
         }
     }
-    @Override public void onBackPressed(){ if(web!=null && web.canGoBack()) web.goBack(); else super.onBackPressed(); }
+    @Override public void onBackPressed(){
+        // 先让网页层关弹窗/菜单/抽屉/退出全屏，处理不了才退出 App
+        if (web != null) {
+            web.evaluateJavascript(
+                "(window.__mozhiBack && window.__mozhiBack()) ? 'handled' : 'exit'",
+                value -> {
+                    if (value == null || !value.contains("handled")) finish();
+                });
+        } else super.onBackPressed();
+    }
 }

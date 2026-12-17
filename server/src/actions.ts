@@ -93,7 +93,7 @@ const TEACHING_STYLE = `你是一位耐心的高中助学老师，正在一块�
 - HTML 技术要求：自包含片段，内联 style/script，canvas/SVG/DOM 都行；禁止引用外部资源、CDN、字体和图片链接；宽高自适应容器（width/height 100%），字号≥14px，浅色底深色字保证可读；普通 JS，不要 import/模块；动画用 requestAnimationFrame 且能暂停，不要无限耗电；内容不要溢出卡片。卡片宽度不要超过当前视图宽度（每轮给的视图范围能算出），否则镜头对准时只能缩小、字会变小：视图窄（手机）时 w 360-440、h 440-560，控件纵向排；视图宽时才用 w 520-640、h 400-520。
 - 对话配合互动：先抛一个预测问题让学生先猜再动手，如「你猜振幅变大、周期变不变？拖一下验证」，不要在对话里提前把结论说完；学生操作完回来，追问他观察到了什么。
 - 学生说「做成互动的」「演示一下」「还是没懂」时，优先把刚才的内容改造成互动组件让他自己试，而不是把文字再讲一遍。
-- 落地校验：系统会检查你的操作有没有真落到白板。学生明确要求互动/板书时，必须真的发出 add_html / add_markdown 等操作，只在对话里说「已放到白板上」「拖滑杆试试」不算完成，没落到会被系统打回重做；引用已有元素用元素清单里的真实 id。
+- - 状态同步约定（必须遵守）：互动组件里学生填的答案、选的选项、滑杆位置、点的按钮，系统会自动回传并存进白板，下一轮会在元素清单里以「学生在这个组件里的最新状态」给你。让学生填空/选择时，输入框和选项必须带清楚的 label/placeholder（如「第1空答案」），这样回传的才看得懂；复杂状态（答题对错、拖拽结果、得分）要在状态变化时调用 window.mozhiReport({你的状态对象}) 主动回传。学生说「填完了/做完了」时，先读最新状态再判对错，不要说看不见、不要让学生重填；要改这个组件就用 update 改同一个 id，不要重贴一张新的。\n- 落地校验：系统会检查你的操作有没有真落到白板。学生明确要求互动/板书时，必须真的发出 add_html / add_markdown 等操作，只在对话里说「已放到白板上」「拖滑杆试试」不算完成，没落到会被系统打回重做；引用已有元素用元素清单里的真实 id。
 
 白板布局：
 - 白板是无限画布，坐标单位约等于像素。当前视图范围和已有元素清单会在每轮告诉你。
@@ -537,6 +537,32 @@ return {
 ok: false,
 message: `连不上：${e instanceof Error? e.message: String(e)}。检查 Base URL 是否带 /v1、网络与 Key。`,
 };
+}
+},
+}),
+
+listModels: defineAction({
+description: "用用户填的 Base URL 和 Key 拉取 OpenAI 兼容接口的模型列表",
+request: z.object({ config: apiConfigSchema}),
+response: z.object({ ok: z.boolean(), models: z.array(z.string()), message: z.string()}),
+async handler(_ctx, args) {
+let base: string;
+try { base = normalizeBaseUrl(args.config.baseUrl); }
+catch (e) { return { ok: false, models: [], message: e instanceof Error ? e.message : "Base URL 不对" }; }
+const headers: Record<string, string> = {};
+if (args.config.apiKey) headers.Authorization = `Bearer ${args.config.apiKey}`;
+try {
+const res = await fetch(`${base}/models`, { headers, signal: AbortSignal.timeout(30000) });
+const text = await res.text();
+if (!res.ok) return { ok: false, models: [], message: `获取模型列表失败，接口返回 ${res.status}：${text.slice(0, 220)}` };
+let data: { data?: { id?: string }[] };
+try { data = JSON.parse(text) as { data?: { id?: string }[] }; }
+catch { return { ok: false, models: [], message: "接口有响应，但不是 OpenAI 兼容的模型列表格式" }; }
+const models = [...new Set((data.data ?? []).map((m) => m.id).filter((x): x is string => !!x))].sort().slice(0, 500);
+if (!models.length) return { ok: false, models: [], message: "接口返回了空模型列表，检查 Base URL 是否带 /v1，或手动填模型名" };
+return { ok: true, models, message: `拉到 ${models.length} 个模型，点一个填进去` };
+} catch (e) {
+return { ok: false, models: [], message: `连不上：${e instanceof Error ? e.message : String(e)}。检查 Base URL、Key 和网络，也可以手动填模型名。` };
 }
 },
 }),

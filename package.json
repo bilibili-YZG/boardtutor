@@ -6,6 +6,8 @@
     "drizzle-orm": "0.45.2",
     "katex": "file:/home/hatch/workspace/space-deps/aizhu-xue-bai-ban/450ac8f2b94763dd8e2dfdeb868fd3b3c8bf5ef8e082e1233a43b50445dc53737c06a3e94b304dc15fc6d1492bf8ffe5de2bef25413f15afc2c1b4ba1deb0635.tgz",
     "lucide-react": "file:/home/hatch/workspace/space-deps/aizhu-xue-bai-ban/dbcbef5279ca43f741c22090b70270ed06ae62713bc9dd82ca9e2d4d3269be0957e043296df95c74182b813a17da3ef507762fba02bf347dc119493e13fa7f17.tgz",
+    "mammoth": "^1.13.1",
+    "pdfjs-dist": "4.2.67",
     "react": "19.2.5",
     "react-dom": "19.2.5",
     "recharts": "2.15.3",

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="AppTheme" parent="@android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@drawable/splash</item>
+        <item name="android:statusBarColor">#251B5C</item>
+        <item name="android:navigationBarColor">#251B5C</item>
+        <item name="android:windowLightStatusBar">false</item>
+    </style>
+</resources>

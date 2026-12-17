@@ -44,7 +44,7 @@ rm -f "$WORK/assets/CNAME" "$WORK/assets/.nojekyll"
   --min-sdk-version 24 --target-sdk-version 34 \
   "$WORK/res.zip"
 
-"$JAVA_HOME/bin/javac" -source 17 -target 17 -cp "$ANDROID_JAR" -d "$WORK/classes" \
+"$JAVA_HOME/bin/javac" -encoding UTF-8 -source 17 -target 17 -cp "$ANDROID_JAR" -d "$WORK/classes" \
   "$HERE/app/src/club/slpd/boardtutor/MainActivity.java"
 "$BT/d8" --lib "$ANDROID_JAR" --min-api 24 --output "$WORK/dex" \
   $(find "$WORK/classes" -name '*.class')

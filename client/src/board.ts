@@ -26,6 +26,10 @@ export interface BoardEl {
   color?: string;
   fontSize?: number;
   blobKey?: string;
+  /** Latest user state inside an interactive HTML card (filled answers,
+   * choices, slider values, button actions), reported by the component
+   * and persisted with the board so the AI sees it next turn. */
+  state?: string;
   author: "ai" | "user";
   /** Height follows the content (estimated on landing, then measured in
    * the DOM and corrected). Cleared when the user drags the resize
@@ -342,14 +346,14 @@ export function applyOps(
         if (op.id && !els.some((e) => e.id === op.id)) missedIds.push(op.id);
         els = els.map((e) => {
           if (e.id !== op.id) return e;
-          const w = op.w ?? e.w;
+          const w = Math.min(1100, Math.max(90, op.w ?? e.w));
           // Width-only resize keeps content-fitted height (refit for the
           // new width); an explicit height is a deliberate size.
           const auto = op.h === undefined && (e.type === "markdown" || e.type === "document" || e.type === "text");
           const resized = {
             ...e,
             w,
-            h: auto ? estimateContentHeight(e.type, e.content ?? "", w, e.fontSize) : (op.h ?? e.h),
+            h: auto ? estimateContentHeight(e.type, e.content ?? "", w, e.fontSize) : Math.min(900, Math.max(50, op.h ?? e.h)),
             autoH: auto ? true : false,
           };
           touched.push(resized);
@@ -377,7 +381,7 @@ export function applyOps(
             color: op.color ?? e.color,
             url: op.url ?? e.url,
             fontSize: op.fontSize ?? e.fontSize,
-            w: op.w ?? e.w,
+            w: Math.min(1100, Math.max(90, op.w ?? e.w)),
             ...(refit
               ? { h: estimateContentHeight(e.type, content ?? "", op.w ?? e.w, op.fontSize ?? e.fontSize), autoH: true }
               : op.h !== undefined
@@ -404,7 +408,7 @@ export function applyOps(
                 : op.op === "add_text"
                   ? "text"
                   : "image";
-        const w = op.w ?? (type === "text" ? 300 : 480);
+        const w = Math.min(1100, Math.max(120, op.w ?? (type === "text" ? 300 : 480))); // 落卡上限：再大也不能占满画布困住学生
         // Height follows content, not the AI's guess: markdown/document/
         // text are estimated from the content (DOM measurement refines
         // it after render). HTML keeps the designed height, clamped to
@@ -414,7 +418,7 @@ export function applyOps(
           ? estimateContentHeight(type, op.content ?? "", w, op.fontSize)
           : type === "html"
             ? Math.min(880, Math.max(320, op.h ?? 500))
-            : (op.h ?? 340);
+            : Math.min(900, Math.max(60, op.h ?? 340));
         const el: BoardEl = {
           id: op.id && !els.some((e) => e.id === op.id) ? op.id : newId(type),
           type,
@@ -521,25 +525,68 @@ const TYPE_LABEL: Record<ElType, string> = {
 };
 
 /** Compact board description the AI sees each turn. */
-export function boardSummary(elements: BoardEl[], view: { x: number; y: number; w: number; h: number }): string {
+export function boardSummary(
+  elements: BoardEl[],
+  view: { x: number; y: number; w: number; h: number },
+  selectedId?: string | null,
+): string {
   const lines = [
     `当前视图范围：x ${Math.round(view.x)}~${Math.round(view.x + view.w)}，y ${Math.round(view.y)}~${Math.round(view.y + view.h)}（白板坐标）`,
+    "下面是白板当前完整状态（学生刚填/刚改/刚选的内容都在里面，以这里为准，不要凭对话记忆猜）：",
   ];
   if (!elements.length) {
     lines.push("白板是空的，第一份板书建议放在 x=40,y=40 附近。");
     return lines.join("\n");
   }
   lines.push(`已有 ${elements.length} 个元素：`);
-  for (const e of elements.slice(-60)) {
-    const excerpt = (e.title ? `《${e.title}》` : "") + (e.content ?? e.label ?? "").replace(/\s+/g, " ").slice(0, e.type === "html" ? 160 : 420);
-    lines.push(
-      `- id=${e.id} ${TYPE_LABEL[e.type]}${e.shape ? `(${e.shape})` : ""} 位置(${Math.round(e.x)},${Math.round(e.y)}) 大小${Math.round(e.w)}x${Math.round(e.h)} ${e.author === "user" ? "[用户批注/上传的]" : "[AI之前放的]"} ${excerpt}`,
-    );
+  // 预算优先给选中元素和互动组件最新状态，正文按剩余预算分配，
+  // 免得前面长卡把后面刚填的答案挤出上下文。
+  const ordered = [...elements].sort((a, b) => {
+    const rank = (e: BoardEl) => (selectedId === e.id ? 0 : e.type === "html" && e.state ? 1 : e.type === "html" ? 2 : 3);
+    return rank(a) - rank(b);
+  });
+  let budget = 26000;
+  const bodyLines: string[] = [];
+  for (const e of ordered) {
+    const head = `- id=${e.id} ${TYPE_LABEL[e.type]}${e.shape ? `(${e.shape})` : ""} 位置(${Math.round(e.x)},${Math.round(e.y)}) 大小${Math.round(e.w)}x${Math.round(e.h)} ${e.author === "user" ? "[用户批注/上传的]" : "[AI之前放的]"}${selectedId === e.id ? " [学生当前选中]" : ""}${e.title ? ` 《${e.title}》` : ""}`;
+    lines.push(head);
+    budget -= head.length;
+    if (e.type === "html") {
+      if (e.state) {
+        let stateText = e.state;
+        try {
+          const parsed = JSON.parse(e.state) as { fields?: unknown; actions?: unknown; custom?: unknown };
+          const fields = Array.isArray(parsed.fields) ? parsed.fields.map((f) =>
+            f && typeof f === "object" ? `${String((f as Record<string, unknown>).label ?? "")} = ${(f as Record<string, unknown>).checked !== undefined ? ((f as Record<string, unknown>).checked ? "已选" : "未选") : String((f as Record<string, unknown>).value ?? "（空）")}` : String(f)) : [];
+          stateText = [...fields, ...(Array.isArray(parsed.actions) ? parsed.actions.map(String) : []), ...(parsed.custom !== undefined ? [`custom: ${typeof parsed.custom === "string" ? parsed.custom.slice(0, 1500) : JSON.stringify(parsed.custom).slice(0, 1500)}`] : [])].join("；");
+        } catch { stateText = e.state.slice(0, 3000); }
+        const st = `  ★学生在这个组件里的最新状态（填的答案/选的选项/滑杆位置/点了什么）：${stateText.slice(0, 4000)}`;
+        lines.push(st); budget -= st.length;
+      } else lines.push("  （这个组件还没回传学生状态；学生可能还没操作，或是老组件）");
+      const visible = (e.content ?? "")
+        .replace(/<script[\s\S]*?<\/script>/gi, " ")
+        .replace(/<style[\s\S]*?<\/style>/gi, " ")
+        .replace(/<[^>]+>/g, " ")
+        .replace(/\s+/g, " ")
+        .trim()
+        .slice(0, 700);
+      if (visible) bodyLines.push(`  [${e.id}] 组件里写给学生看的文字：${visible}`);
+    } else if (e.content) {
+      bodyLines.push(`  [${e.id}] 内容：${e.content.slice(0, 2400)}`);
+    } else if (e.label) {
+      bodyLines.push(`  [${e.id}] 标注文字：${e.label.slice(0, 500)}`);
+    }
+    if (e.type === "image") lines.push("  （图片元素，学生发到对话或圈选时你才能看到图本身）");
+  }
+  for (const bl of bodyLines) {
+    if (budget <= 0) { lines.push("  （其余元素正文因长度省略，元素清单和互动状态在上面）"); break; }
+    lines.push(bl.slice(0, Math.max(0, budget)));
+    budget -= bl.length;
   }
   const right = Math.max(...elements.map((e) => e.x + e.w));
   const bottom = Math.max(...elements.map((e) => e.y + e.h));
-  lines.push(`已有内容最右到 x=${Math.round(right)}，最下到 y=${Math.round(bottom)}，新内容避开重叠。`);
-  return lines.join("\n").slice(0, 18000);
+  lines.push(`已有内容最右到 x=${Math.round(right)}，最下到 y=${Math.round(bottom)}，新内容避开重叠。删改已有卡片用上面真实 id 的 update/delete，不要重贴一张新的。`);
+  return lines.join("\n").slice(0, 30000);
 }
 
 /** Describe a user annotation + what it overlaps, for "问 AI 这里". */

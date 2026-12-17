@@ -19,6 +19,7 @@ import {
 } from "./board";
 import { Markdown } from "./markdown";
 import { captureBoardImage, downloadBlob, exportBoardPng } from "./exportPng";
+import { extractDocText } from "./extractDoc";
 
 interface BoardState { id: number; name: string; elements: BoardEl[]; camera: Camera }
 interface ChatMsg { id: string; role: "user" | "assistant"; content: string; imageUrls: string[] }
@@ -30,13 +31,14 @@ interface Settings {
 type Attachment =
   | { kind: "image"; name: string; dataBase64: string; mimeType: string; previewUrl: string; blobKey?: string }
   | { kind: "doc"; name: string; text: string };
+interface StagedFile { id: string; sessionId?: number; name: string; kind: "image" | "doc"; status: "parsing" | "ready" | "error"; error?: string; truncated?: boolean; selected: boolean; att?: Attachment }
 type Tool = "select" | "pan" | "pen" | "ellipse" | "rect" | "arrow" | "text" | "eraser" | "crop";
 type Layer = "all" | "ai" | "user";
 type Panel = null | "settings" | "mistakes" | "history" | "transfer" | "saveMistake";
 type PortraitLayout = "drawer" | "split" | "floating" | "columns" | "focus" | "conversation";
 const LAYOUTS: [PortraitLayout,string,string][] = [["drawer","底部抽屉","白板全屏，对话从底部展开，可拖高低"],["split","上下分屏","上白板下对话，互不遮挡同时看"],["floating","悬浮小窗","对话小窗可拖动、缩放、最小化"],["columns","左右分栏","左白板右对话，适合大屏"],["focus","沉浸白板","只留悬浮输入框，专注看板书"],["conversation","对话全屏","专注阅读和提问，白板先收起"]];
 const DEFAULT_CAMERA: Camera = { x: 24, y: 24, zoom: 1.15 };
-const MIN_ZOOM = 0.12, MAX_ZOOM = 3, READ_MAX_ZOOM = 1.35;
+const MIN_ZOOM = 0.3, MAX_ZOOM = 3, READ_MAX_ZOOM = 1.35;
 
 const SUBJECTS = ["数学", "物理", "化学", "语文", "英语", "生物", "其他"];
 const PRESETS = [
@@ -104,12 +106,57 @@ async function processImageFile(file: File): Promise<{ dataBase64: string; mimeT
 // at the displayed size. Zoom changes arrive by postMessage (no reload, so
 // component state survives pinch/wheel zoom) and re-fire resize so canvas
 // components redraw at the new size.
-function wrapInteractiveHtml(content: string, zoom: number): string {
+function wrapInteractiveHtml(content: string, zoom: number, savedState?: string): string {
   const z = Math.round(zoom * 100) / 100;
+  // State sync: the component reports its latest user state (filled
+  // answers, choices, slider positions, button clicks) to the host,
+  // which persists it on the board element and feeds it to the AI next
+  // turn. Form fields are collected automatically (old components
+  // included); components can also call window.mozhiReport(obj) or set
+  // window.__mozhiState. Saved state is restored on load so a refresh
+  // does not lose what the student filled in.
+  const reporter = "<script>(function(){"
+    + "var actions=[];var timer=null;"
+    + "function labelOf(el){var t=el.getAttribute('aria-label')||'';"
+    + "if(!t&&el.id){var l=document.querySelector('label[for=\"'+el.id+'\"]');if(l)t=l.textContent.trim();}"
+    + "if(!t)t=el.getAttribute('placeholder')||el.getAttribute('name')||el.id||'';"
+    + "if(!t){var p=el.closest('label');if(p)t=p.textContent.replace(/\s+/g,' ').trim().slice(0,40);}"
+    + "return t||el.type||el.tagName.toLowerCase();}"
+    + "function collect(){var fields=[];var els=document.querySelectorAll('input:not([type=file]),textarea,select');"
+    + "for(var i=0;i<els.length;i++){var el=els[i];var f={k:i,label:labelOf(el),type:el.type||el.tagName.toLowerCase()};"
+    + "if(el.type==='checkbox'||el.type==='radio'){f.value=el.value||'已选';f.checked=!!el.checked;}"
+    + "else f.value=el.value;"
+    + "fields.push(f);}"
+    + "var out={fields:fields,actions:actions.slice(-12)};"
+    + "try{if(window.__mozhiState!==undefined)out.custom=typeof window.__mozhiState==='string'?window.__mozhiState:JSON.stringify(window.__mozhiState);}catch(e){}"
+    + "return out;}"
+    + "function report(){clearTimeout(timer);timer=setTimeout(function(){try{parent.postMessage({type:'aizhu-state',state:collect()},'*');}catch(e){}},120);}"
+    + "window.mozhiReport=function(st){window.__mozhiState=st;report();};"
+    + "document.addEventListener('input',report,true);"
+    + "document.addEventListener('change',report,true);"
+    + "document.addEventListener('click',function(e){var b=e.target.closest&&e.target.closest('button,[role=button]');"
+    + "if(b){actions.push('点了「'+(b.textContent||'').replace(/\s+/g,' ').trim().slice(0,30)+'」');if(actions.length>30)actions=actions.slice(-30);report();}},true);"
+    + "window.addEventListener('message',function(e){var d=e.data;if(!d)return;"
+    + "if(d.type==='aizhu-zoom'&&typeof d.zoom==='number'&&d.zoom>0){document.documentElement.style.zoom=d.zoom;window.dispatchEvent(new Event('resize'));}"
+    + "if(d.type==='aizhu-request-state'){try{parent.postMessage({type:'aizhu-state',state:collect(),requestId:d.requestId},'*');}catch(err){}}});"
+    + "var saved=" + JSON.stringify(savedState ?? "").replace(/</g, "\\u003c") + ";"
+    + "function restore(){if(!saved)return;try{var st=JSON.parse(saved);"
+    + "if(st.custom!==undefined){try{window.__mozhiState=JSON.parse(st.custom);}catch(e){window.__mozhiState=st.custom;}}"
+    + "if(st.actions)actions=st.actions.slice(-12);"
+    + "var els=document.querySelectorAll('input:not([type=file]),textarea,select');"
+    + "var byKey={};var byLabel={};(st.fields||[]).forEach(function(f){if(typeof f==='string'){var i=f.indexOf(' = ');if(i>0)byLabel[f.slice(0,i)]=f.slice(i+3);}else if(f&&typeof f.k==='number')byKey[f.k]=f;});"
+    + "for(var i=0;i<els.length;i++){try{var el=els[i];var f=byKey[i];"
+    + "if(f){if(el.type==='checkbox'||el.type==='radio')el.checked=!!f.checked;else el.value=f.value==null?'':f.value;}"
+    + "else{var v=byLabel[labelOf(el)];if(v===undefined||v==='（空）')continue;if(el.type==='checkbox'||el.type==='radio')el.checked=(el.value===v||v==='已选');else el.value=v;}"
+    + "el.dispatchEvent(new Event('input',{bubbles:true}));el.dispatchEvent(new Event('change',{bubbles:true}));}catch(err){}}"
+    + "}catch(e){}}"
+    + "if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',function(){restore();setTimeout(report,350);});"
+    + "else{restore();setTimeout(report,350);}"
+    + "})();</" + "script>";
   return "<!doctype html><html><head><meta charset=\"utf-8\">"
     + "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'\">"
     + "<style>html{zoom:" + z + "}html,body{margin:0;height:100%;box-sizing:border-box}*,*::before,*::after{box-sizing:inherit}</style>"
-    + "<script>window.addEventListener('message',function(e){var d=e.data;if(d&&d.type==='aizhu-zoom'&&typeof d.zoom==='number'&&d.zoom>0){document.documentElement.style.zoom=d.zoom;window.dispatchEvent(new Event('resize'));}});</script>"
+    + reporter
     + "</head><body>" + content + "</body></html>";
 }
 
@@ -156,6 +203,7 @@ export function App() {
     const mq = window.matchMedia("(prefers-color-scheme: dark)");
     const apply = () => {
       const resolved = settings.theme === "system" ? (mq.matches ? "dark" : "light") : settings.theme;
+      (window as unknown as { MozhiAndroid?: { setTheme?: (d: boolean) => void } }).MozhiAndroid?.setTheme?.(resolved === "dark");
       document.documentElement.dataset.theme = resolved;
       document.documentElement.dataset.themePref = settings.theme;
     };
@@ -165,7 +213,7 @@ export function App() {
   }, [settings.theme]);
   const [tab, setTab] = useState<"board" | "chat">("board");
   const [portraitLayout, setPortraitLayout] = useState<PortraitLayout>(()=>{try{const v=localStorage.getItem("aizhu-layout");return LAYOUTS.some(l=>l[0]===v)?(v as PortraitLayout):(window.innerWidth>=1100||(window.innerWidth>=700&&window.innerWidth>window.innerHeight)?"columns":"drawer");}catch{return "drawer";}});
-  const [chatRatio, setChatRatio] = useState(()=>{try{return Number(localStorage.getItem("aizhu-chat-ratio"))||0.42;}catch{return 0.42;}});
+  const [chatRatio, setChatRatio] = useState(()=>{try{const v=localStorage.getItem("aizhu-chat-ratio");return v===null?0.42:Math.min(.97,Math.max(0,Number(v)||0));}catch{return 0.42;}});
   const [chatOpen, setChatOpen] = useState(true);
   const [gripDragging, setGripDragging] = useState(false);
   // 左右分栏时对话宽度可拖：null = 用 CSS 默认 clamp，拖过后记住像素宽
@@ -214,12 +262,26 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
     };
   }, []);
   const [installPrompt, setInstallPrompt] = useState<any>(null);
+  const isApp = typeof location !== "undefined" && (location.hostname === "appassets.androidplatform.net" || !!(window as unknown as { __MOZHI_APP__?: boolean }).__MOZHI_APP__ || !!(window as unknown as { MozhiAndroid?: unknown }).MozhiAndroid);
+  const appVersion = (window as unknown as { MozhiAndroid?: { getVersion?: () => string } }).MozhiAndroid?.getVersion?.() ?? "";
   const [floatRect, setFloatRect] = useState(()=>{try{return JSON.parse(localStorage.getItem("aizhu-float")||"null")||{x:24,y:90,w:340,h:440};}catch{return{x:24,y:90,w:340,h:440};}});
   const [floatMin, setFloatMin] = useState(false);
   useEffect(()=>{try{localStorage.setItem("aizhu-layout",portraitLayout);}catch{}},[portraitLayout]);
   useEffect(()=>{try{localStorage.setItem("aizhu-chat-ratio",String(chatRatio));localStorage.setItem("aizhu-float",JSON.stringify(floatRect));}catch{}},[chatRatio,floatRect]);
   useEffect(()=>{const f=()=>setIsFullscreen(!!document.fullscreenElement);document.addEventListener("fullscreenchange",f);const b=(e:any)=>{e.preventDefault();setInstallPrompt(e);};window.addEventListener("beforeinstallprompt",b);return()=>{document.removeEventListener("fullscreenchange",f);window.removeEventListener("beforeinstallprompt",b);};},[]);
   useEffect(()=>{if(!immersive)return;const k=(e:KeyboardEvent)=>{if(e.key==="Escape")setImmersive(false);};window.addEventListener("keydown",k);return()=>window.removeEventListener("keydown",k);},[immersive]);
+  // 安卓返回键分层：关弹窗/菜单 → 退出全屏 → 收抽屉 → 才退出 App（壳调用）
+  const backStateRef = useRef({ panel: null as Panel, layoutMenu: false, toolMenu: false, immersive: false, chatRatio: 0.42, staged: 0 });
+  useEffect(() => {
+    (window as unknown as { __mozhiBack?: () => boolean }).__mozhiBack = () => {
+      const st = backStateRef.current;
+      if (st.panel) { setPanel(null); return true; }
+      if (st.layoutMenu || st.toolMenu) { setLayoutMenu(false); setToolMenu(false); return true; }
+      if (st.immersive) { setImmersive(false); return true; }
+      if (st.chatRatio > 0.02) { setChatRatio(0); return true; }
+      return false;
+    };
+  }, []);
   // 空间 iframe 里调原生全屏会在安卓 WebView 挂住像卡死：嵌入时走沉浸
   // 全屏（收底栏、白板占满）；网页版真全屏，超时/失败自动回退沉浸。
   const toggleFullscreen=useCallback(async()=>{
@@ -311,6 +373,7 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
   // live zoom is pushed into the document by postMessage instead.
   const htmlSrcRef = useRef(new Map<string, { content: string; src: string }>());
   const htmlFrameRefs = useRef(new Map<string, HTMLIFrameElement>());
+  const stateAckRef = useRef(new Map<string, () => void>());
   const postZoomToFrames = useCallback((zoom: number) => {
     const z = Math.round(zoom * 100) / 100;
     for (const frame of htmlFrameRefs.current.values()) {
@@ -323,6 +386,7 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
   // the card should have. Cards the user resized by hand (autoH=false)
   // are left alone. The estimate in board.ts covers the first paint.
   const zoomRef = useRef(1.15);
+  const cameraRef = useRef<Camera>({ ...DEFAULT_CAMERA });
   const measureObserverRef = useRef<ResizeObserver | null>(null);
   const measureCardBody = useCallback((node: HTMLDivElement | null) => {
     if (!node) return;
@@ -333,6 +397,13 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
           const id = el.dataset.measureId;
           if (!id || !el.isConnected || el.offsetHeight === 0) continue;
           const z = Math.max(0.05, zoomRef.current);
+          // Zoom alone must never change card height (no deformation/jump):
+          // only refit when the board-unit width actually changed.
+          const bw = Math.round(el.offsetWidth / z);
+          const sig = bw + ":" + (el.dataset.measureLen ?? "");
+          if (el.dataset.measureSig === sig && el.dataset.measuredOnce) continue;
+          el.dataset.measureSig = sig;
+          el.dataset.measuredOnce = "1";
           const measured = Math.round(CARD_HEADER_H + el.offsetHeight / z);
           setBoards((prev) => {
             let changed = false;
@@ -376,6 +447,16 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
 
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [staged, setStaged] = useState<StagedFile[]>([]);
+  const stageUploadRef = useRef(new Map<string, Promise<{ key: string; url: string }>>());
+  const transferLockRef = useRef(false);
+  const stagedSessionRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (stagedSessionRef.current !== null && stagedSessionRef.current !== activeSessionId) setStaged([]);
+    stagedSessionRef.current = activeSessionId;
+  }, [activeSessionId]);
+  const [dropChatHot, setDropChatHot] = useState(false);
+  useEffect(() => { backStateRef.current = { panel, layoutMenu, toolMenu, immersive, chatRatio, staged: staged.length }; });
   const [focusEl, setFocusEl] = useState<BoardEl | null>(null);
   const [thinking, setThinking] = useState(false);
   const [thinkingLabel, setThinkingLabel] = useState("老师在白板上写");
@@ -395,7 +476,37 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
   const board = boards.find((b) => b.id === activeBoardId) ?? boards[0];
   const elements = board?.elements ?? [];
   const camera = board?.camera ?? { ...DEFAULT_CAMERA };
+  const boardLayerRef = useRef<HTMLDivElement | null>(null);
+  const transientCamRef = useRef<{ cam: Camera; base: Camera } | null>(null);
+  const wheelCommitRef = useRef<number | null>(null);
+  const setCameraRef = useRef<(cam: Camera) => void>(() => undefined);
+  // During pan/pinch/wheel, move the board layer with a compositor
+  // transform only (no React re-render of cards/chat per move); commit
+  // the real camera once the gesture ends, then cards re-layout crisp.
+  const applyTransientCam = useCallback((cam: Camera, base: Camera) => {
+    transientCamRef.current = { cam, base };
+    const layer = boardLayerRef.current;
+    if (layer) {
+      const sc = cam.zoom / base.zoom;
+      layer.style.transform = `translate(${cam.x}px, ${cam.y}px) scale(${sc})`;
+    }
+    const wrap = boardWrapRef.current;
+    if (wrap) wrap.style.backgroundPosition = `${cam.x}px ${cam.y}px`;
+  }, []);
+  const commitTransientCam = useCallback(() => {
+    const t = transientCamRef.current;
+    transientCamRef.current = null;
+    if (wheelCommitRef.current) { window.clearTimeout(wheelCommitRef.current); wheelCommitRef.current = null; }
+    if (t) setCameraRef.current(t.cam);
+  }, []);
   zoomRef.current = camera.zoom;
+  cameraRef.current = camera;
+  // 手势提交后显式复原 layer transform，避免手写 scale 残留造成二次缩放
+  useEffect(() => {
+    if (!transientCamRef.current && boardLayerRef.current) {
+      boardLayerRef.current.style.transform = `translate(${Math.round(camera.x)}px, ${Math.round(camera.y)}px)`;
+    }
+  }, [camera.x, camera.y, camera.zoom]);
   const visibleElements = useMemo(
     () => elements.filter((e) => layer === "all" || e.author === layer),
     [elements, layer],
@@ -406,6 +517,46 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
     const raf = window.requestAnimationFrame(() => postZoomToFrames(camera.zoom));
     return () => window.cancelAnimationFrame(raf);
   }, [camera.zoom, postZoomToFrames]);
+
+  // Interactive cards report their latest user state; persist it on the
+  // element so refresh keeps it and the next AI turn can see it.
+  useEffect(() => {
+    const onMsg = (e: MessageEvent) => {
+      const d = e.data as { type?: string; state?: unknown; requestId?: string } | null;
+      if (!d || d.type !== "aizhu-state" || !d.state) return;
+      let frameKey: string | null = null;
+      for (const [key, frame] of htmlFrameRefs.current) {
+        if (frame.contentWindow === e.source) { frameKey = key; break; }
+      }
+      if (!frameKey) return;
+      const ack = d.requestId ? stateAckRef.current.get(d.requestId) : undefined;
+      if (d.requestId) stateAckRef.current.delete(d.requestId);
+      const sep = frameKey.indexOf(":");
+      const boardId = Number(frameKey.slice(0, sep));
+      const elId = frameKey.slice(sep + 1);
+      const raw = d.state as { fields?: unknown; actions?: unknown; custom?: unknown };
+      const trimmed = {
+        fields: Array.isArray(raw.fields) ? raw.fields.slice(0, 200).map((f) =>
+          typeof f === "string" ? f.slice(0, 500)
+          : f && typeof f === "object" ? { ...(f as Record<string, unknown>), label: String((f as Record<string, unknown>).label ?? "").slice(0, 80), value: String((f as Record<string, unknown>).value ?? "").slice(0, 4000) }
+          : f) : [],
+        actions: Array.isArray(raw.actions) ? raw.actions.slice(-12).map((a) => String(a).slice(0, 80)) : [],
+        ...(raw.custom !== undefined ? { custom: typeof raw.custom === "string" && raw.custom.length > 8000 ? JSON.stringify({ __truncated: true, preview: raw.custom.slice(0, 2000) }) : raw.custom } : {}),
+      };
+      const state = JSON.stringify(trimmed);
+      const nextBoards = boardsRef.current.map((b) => {
+        if (b.id !== boardId) return b;
+        const target = b.elements.find((x) => x.id === elId);
+        if (!target || target.state === state) return b;
+        return { ...b, elements: b.elements.map((x) => (x.id === elId ? { ...x, state } : x)) };
+      });
+      boardsRef.current = nextBoards;
+      setBoards(nextBoards);
+      ack?.();
+    };
+    window.addEventListener("message", onMsg);
+    return () => window.removeEventListener("message", onMsg);
+  }, []);
 
   // Floating board controls (zoom / selection bar) sit above whatever
   // chat surface covers the board's bottom edge, instead of hiding
@@ -553,6 +704,7 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
     },
     [board, updateBoard],
   );
+  setCameraRef.current = setCamera;
 
   // ---- user-side board editing (delete / modify / duplicate, undoable) ----
   const snapshotForUndo = useCallback((label: string, boardId?: number, els?: BoardEl[]) => {
@@ -650,14 +802,14 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
       if (reading) {
         // 按宽度定阅读缩放（不再用下限把卡片撑出屏幕）；高卡片顶对齐，
         // 标题和开头先露出来，矮内容在可见区居中。
-        zoom = Math.min(READ_MAX_ZOOM, Math.max(0.55, (vw - 16) / Math.max(rect.w, 1)));
+        zoom = Math.min(READ_MAX_ZOOM, Math.max(0.8, (vw - 16) / Math.max(rect.w, 1)));
         camY =
           rect.h * zoom <= visH - 16
             ? visH / 2 - (rect.y + rect.h / 2) * zoom
             : 12 - rect.y * zoom;
       } else {
         const fit = Math.min(vw / Math.max(rect.w, 1), visH / Math.max(rect.h, 1));
-        zoom = Math.min(1.4, Math.max(MIN_ZOOM, fit));
+        zoom = Math.min(1.4, Math.max(0.45, fit)); // fit-all 也不许缩到看不见字
         camY = visH / 2 - (rect.y + rect.h / 2) * zoom;
       }
       const cam: Camera = {
@@ -677,7 +829,7 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
   // refit the camera to it instead of leaving it clipped.
   const fittedBoardsRef = useRef<Set<string>>(new Set());
   useEffect(() => {
-    if (!board || !board.elements.length || loadedSessionRef.current === null) return;
+    if (!board || !board.elements.length || loadedSessionRef.current === null || gripDragging) return;
     const key = `${loadedSessionRef.current}:${board.id}`;
     if (fittedBoardsRef.current.has(key)) return;
     const wrap = boardWrapRef.current;
@@ -891,9 +1043,11 @@ setSessionTitle(title);
 void api.renameSession({ id: activeSessionId, title}).catch(() => undefined);
 void queryClient.invalidateQueries({ queryKey: ["sessions"]});
 }
-const summaryOf = (b: BoardState) =>
-`当前白板：「${b.name}」（共 ${boardsRef.current.length} 块白板：${boardsRef.current.map((x) => `「${x.name}」`).join("、")}）\n` +
-boardSummary(b.elements, viewRect());
+const summaryOf = (b: BoardState) => {
+const fresh = boardsRef.current.find((x) => x.id === b.id) ?? b;
+return `当前白板：「${fresh.name}」（共 ${boardsRef.current.length} 块白板：${boardsRef.current.map((x) => `「${x.name}」`).join("、")}）\n` +
+boardSummary(fresh.elements, viewRect(), selectedId);
+};
 const chatConfig =
 settings.mode === "custom"
 ? {
@@ -901,6 +1055,20 @@ baseUrl: settings.baseUrl, apiKey: settings.apiKey,
 model: settings.model, temperature: settings.temperature,
 }
 : null;
+// 先向所有互动组件要最新状态（学生刚填的答案/滑杆位置），等回传落盘再组上下文
+if (htmlFrameRefs.current.size) {
+const waits: Promise<void>[] = [];
+for (const frame of htmlFrameRefs.current.values()) {
+const requestId = newId("state");
+waits.push(new Promise<void>((resolve) => {
+stateAckRef.current.set(requestId, resolve);
+window.setTimeout(() => { stateAckRef.current.delete(requestId); resolve(); }, 700);
+}));
+try { frame.contentWindow?.postMessage({ type: "aizhu-request-state", requestId }, "*"); } catch { /* ignore */ }
+}
+await Promise.all(waits);
+await new Promise((r) => window.setTimeout(r, 60));
+}
 try {
 const result = await api.chat({
 sessionId: activeSessionId,
@@ -909,7 +1077,7 @@ images: imageAtts.map((a) => ({
 dataBase64: a.dataBase64, mimeType: a.mimeType, blobKey: a.blobKey,
 })),
 boardSummary: summaryOf(board),
-focusContext: focus? focusContext(focus, board.elements): undefined,
+focusContext: focus ? focusContext(boardsRef.current.find((b) => b.id === board.id)?.elements.find((e) => e.id === focus.id) ?? focus, boardsRef.current.find((b) => b.id === board.id)?.elements ?? board.elements) : undefined,
 config: chatConfig,
 });
 if (!stillHere()) { showNotice("刚才那轮回复已存进原来的会话，切回去能看到"); return; }
@@ -1015,88 +1183,131 @@ if (el && messages.length) el.scrollTop = el.scrollHeight;
 }, [messages, thinking, tab]);
 
 // ---- attachments / uploads ----
-const addChatFiles = useCallback(
-async (files: FileList | File[]) => {
+// 上传先进入备选区：解析状态可见，可多选，选放到白板/发到对话/删除，不直接塞
+const stageFiles = useCallback(async (files: FileList | File[]) => {
 const forSession = loadedSessionRef.current;
-for (const file of Array.from(files).slice(0, 4)) {
-try {
-if (file.type.startsWith("image/")) {
-const processed = await processImageFile(file);
+for (const file of Array.from(files).slice(0, 8)) {
 if (loadedSessionRef.current !== forSession) return;
-const att: Attachment = { kind: "image", name: file.name,...processed};
-setAttachments((prev) => [...prev, att].slice(0, 4));
-void api
-.uploadImage({ dataBase64: processed.dataBase64, mimeType: processed.mimeType})
-.then((up) => {
-setAttachments((prev) =>
-prev.map((a) =>
-a.kind === "image" && a.previewUrl === processed.previewUrl
-? {...a, blobKey: up.key}
-: a,
-),
-);
-})
+const id = newId("stage");
+const kind = file.type.startsWith("image/") ? "image" as const : "doc" as const;
+setStaged((prev) => [...prev, { id, sessionId: forSession ?? undefined, name: file.name, kind, status: "parsing" as const, selected: true }]);
+try {
+let att: Attachment; let truncated = false;
+if (kind === "image") {
+const processed = await processImageFile(file);
+att = { kind: "image", name: file.name, ...processed };
+const upPromise = api.uploadImage({ dataBase64: processed.dataBase64, mimeType: processed.mimeType });
+stageUploadRef.current.set(id, upPromise);
+void upPromise.then((up) => setStaged((prev) => prev.map((x) => x.id === id && x.att?.kind === "image" ? { ...x, att: { ...x.att, blobKey: up.key, previewUrl: up.url || x.att.previewUrl } } : x)))
 .catch(() => undefined);
 } else {
-const text = await file.text();
-if (loadedSessionRef.current !== forSession) return;
-setAttachments((prev) =>
-[...prev, { kind: "doc" as const, name: file.name, text: text.slice(0, 30000)}].slice(0, 4),
-);
+const r = await extractDocText(file);
+att = { kind: "doc", name: file.name, text: r.text };
+truncated = r.truncated;
 }
-} catch {
-showNotice(`文件「${file.name}」读取失败`);
+if (loadedSessionRef.current !== forSession) { setStaged((prev) => prev.filter((x) => x.id !== id)); return; }
+setStaged((prev) => prev.map((x) => x.id === id ? { ...x, status: "ready" as const, att, truncated } : x));
+} catch (e) {
+const msg = e instanceof Error ? e.message : `文件「${file.name}」解析失败`;
+setStaged((prev) => prev.map((x) => x.id === id ? { ...x, status: "error" as const, error: msg } : x));
+showNotice(msg);
 }
 }
-},
-[showNotice],
-);
+}, [showNotice]);
+const addChatFiles = stageFiles;
+const placeFilesOnBoard = useCallback(async (files: FileList | File[], _at?: Pt) => { await stageFiles(files); }, [stageFiles]);
 
-const placeFilesOnBoard = useCallback(
-async (files: FileList | File[], at?: Pt) => {
-if (!board) return;
-const forSession = loadedSessionRef.current;
-const view = viewRect();
-let offset = 0;
-for (const file of Array.from(files).slice(0, 4)) {
-const x = (at?.x?? view.x + view.w / 2 - 220) + offset;
-const y = (at?.y?? view.y + 60) + offset;
-offset += 36;
+const stagedToChat = useCallback(async (ids: string[]) => {
+if (transferLockRef.current) { showNotice("正在处理上一批附件，稍等一下"); return; }
+transferLockRef.current = true;
 try {
-if (file.type.startsWith("image/")) {
-const processed = await processImageFile(file);
-if (loadedSessionRef.current !== forSession) return;
-const el: BoardEl = {
-id: newId("img"), type: "image", x, y, w: 440, h: 340,
-title: file.name, url: processed.previewUrl, author: "user",
-};
-setElements((els) => [...els, el]);
-void api
-.uploadImage({ dataBase64: processed.dataBase64, mimeType: processed.mimeType})
-.then((up) =>
-setElements((els) =>
-els.map((e) => (e.id === el.id? {...e, url: up.url, blobKey: up.key}: e)),
-),
-)
-.catch(() => undefined);
+const forSession = loadedSessionRef.current;
+const items = staged.filter((x) => ids.includes(x.id) && x.status === "ready" && x.att && (x.sessionId === undefined || x.sessionId === loadedSessionRef.current));
+if (!items.length) { showNotice("备选区里还没有解析好的文件"); return; }
+const room = 4 - attachments.length;
+if (room <= 0) { showNotice("对话附件最多 4 个，先发掉或删掉一些"); return; }
+const take = await Promise.all(items.slice(0, room).map(async (x) => {
+const up = stageUploadRef.current.get(x.id);
+if (up && x.att?.kind === "image" && !x.att.blobKey) { try { const r = await up; return { ...x, att: { ...x.att, blobKey: r.key, previewUrl: r.url || x.att.previewUrl } }; } catch { /* keep local */ } }
+return x;
+}));
+if (loadedSessionRef.current !== forSession) { showNotice("已切换会话，这批附件没发过去"); return; }
+setAttachments((prev) => [...prev, ...take.map((x) => x.att as Attachment)].slice(0, 4));
+setStaged((prev) => prev.filter((x) => !take.some((t) => t.id === x.id)));
+openChat();
+showNotice(items.length > room ? `已发 ${room} 个到对话，附件上限 4 个，剩下的还在备选区` : "已发到对话，发送时 AI 能看到");
+} finally { transferLockRef.current = false; }
+}, [staged, attachments.length, openChat, showNotice]);
+
+const stagedToBoard = useCallback(async (ids: string[]) => {
+if (transferLockRef.current) { showNotice("正在处理上一批附件，稍等一下"); return; }
+transferLockRef.current = true;
+try {
+const forSession = loadedSessionRef.current;
+const items = staged.filter((x) => ids.includes(x.id) && x.status === "ready" && x.att && (x.sessionId === undefined || x.sessionId === loadedSessionRef.current));
+if (!items.length || !board) { showNotice("备选区里还没有解析好的文件"); return; }
+const view = viewRect();
+const readyItems = await Promise.all(items.map(async (x) => {
+const up = stageUploadRef.current.get(x.id);
+if (up && x.att?.kind === "image" && !x.att.blobKey) { try { const r = await up; return { ...x, att: { ...x.att, blobKey: r.key, previewUrl: r.url || x.att.previewUrl } }; } catch { /* keep local */ } }
+return x;
+}));
+if (loadedSessionRef.current !== forSession) { showNotice("已切换会话，这批文件没放到白板"); return; }
+const els: BoardEl[] = readyItems.map((x, i) => x.att?.kind === "image"
+? { id: newId("img"), type: "image" as const, x: view.x + 40 + i * 36, y: view.y + 40 + i * 36, w: 440, h: 340, title: x.name, url: x.att.previewUrl, blobKey: x.att.blobKey, author: "user" as const }
+: { id: newId("doc"), type: "document" as const, x: view.x + 40 + i * 36, y: view.y + 40 + i * 36, w: 500, h: 460, title: x.name, content: x.att?.kind === "doc" ? x.att.text : "", author: "user" as const });
+setElements((prev) => [...prev, ...els]);
+setStaged((prev) => prev.filter((x) => !items.some((t) => t.id === x.id)));
+setTab("board");
+window.setTimeout(() => fitCamera({ x: els[0]?.x ?? view.x, y: els[0]?.y ?? view.y, w: 520, h: 480 }, board.id, true), 60);
+showNotice("已放到白板上（标了「我」），问 AI 时它能看到");
+} finally { transferLockRef.current = false; }
+}, [staged, board, setElements, viewRect, fitCamera, showNotice]);
+
+// 白板元素 → 备选区（拖到对话/选中点发到对话），元素留在白板
+const elementToStaging = useCallback(async (el: BoardEl) => {
+const forSession = loadedSessionRef.current;
+let att: Attachment | null = null;
+if (el.type === "image" && el.url) {
+const m = /^data:([^;]+);base64,(.*)$/.exec(el.url);
+if (m) {
+att = { kind: "image", name: el.title ?? "白板图片", previewUrl: el.url, mimeType: m[1] ?? "image/png", dataBase64: m[2] ?? "", blobKey: el.blobKey };
 } else {
-const text = await file.text();
-setElements((els) => [
-...els,
-{
-id: newId("doc"), type: "document", x, y, w: 500, h: 460,
-title: file.name, content: text.slice(0, 30000), author: "user",
-},
-]);
-}
+try {
+const resp = await fetch(el.url);
+if (!resp.ok) throw new Error(String(resp.status));
+const blob = await resp.blob();
+const processed = await processImageFile(new File([blob], el.title ?? "白板图片", { type: blob.type || "image/png" }));
+att = { kind: "image", name: el.title ?? "白板图片", ...processed, blobKey: el.blobKey };
 } catch {
-showNotice(`文件「${file.name}」读取失败`);
+showNotice("这张网络图片读不出来，没法发给 AI，截图发图试试");
+return;
 }
 }
-showNotice("已贴到白板上（标了「我」），问 AI 时它能看到");
-},
-[board, setElements, showNotice, viewRect],
-);
+} else {
+const text = [el.title, el.label, el.content].filter(Boolean).join("\n");
+if (!text) { showNotice("这个元素没有可发送的文字内容"); return; }
+att = { kind: "doc", name: el.title ?? "白板内容", text: text.slice(0, 30000) };
+}
+if (loadedSessionRef.current !== forSession) return;
+const finalAtt: Attachment = att;
+setStaged((prev) => [...prev, { id: newId("stage"), sessionId: forSession ?? undefined, name: finalAtt.name, kind: finalAtt.kind, status: "ready" as const, selected: true, att: finalAtt }]);
+showNotice("已加入备选区，点「发到对话」就能发给 AI");
+}, [showNotice]);
+
+// 对话消息 → 白板卡片，落在镜头可见区并对准
+const messageToBoard = useCallback((m: ChatMsg) => {
+if (!board) return;
+const view = viewRect();
+const els: BoardEl[] = [];
+if (m.content.trim()) els.push({ id: newId("card"), type: "markdown", x: view.x + 40, y: view.y + 40, w: 480, h: estimateContentHeight("markdown", m.content, 480), title: m.role === "assistant" ? "老师说的" : "我问的", content: m.content, author: m.role === "assistant" ? "ai" : "user" });
+m.imageUrls.forEach((url, i) => els.push({ id: newId("img"), type: "image", x: view.x + 60 + i * 36, y: view.y + 80 + i * 36, w: 440, h: 340, title: "对话图片", url, author: "user" }));
+if (!els.length) return;
+setElements((prev) => [...prev, ...els]);
+setTab("board");
+window.setTimeout(() => fitCamera({ x: els[0]?.x ?? view.x, y: els[0]?.y ?? view.y, w: 520, h: 480 }, board.id, true), 60);
+showNotice("已放到白板上");
+}, [board, setElements, viewRect, fitCamera, showNotice]);
 
 useEffect(() => {
 const onPaste = (e: ClipboardEvent) => {
@@ -1145,20 +1356,18 @@ e.preventDefault();
 const rect = wrap.getBoundingClientRect();
 const sx = e.clientX - rect.left;
 const sy = e.clientY - rect.top;
-setBoards((prev) =>
-prev.map((b) => {
-if (b.id!== (activeBoardId?? prev[0]?.id)) return b;
-const cam = b.camera;
-const zoom = Math.min(3, Math.max(0.12, cam.zoom * Math.exp(-e.deltaY * 0.0016)));
-const bx = (sx - cam.x) / cam.zoom;
-const by = (sy - cam.y) / cam.zoom;
-return {...b, camera: { zoom, x: sx - bx * zoom, y: sy - by * zoom}};
-}),
-);
+const base = transientCamRef.current?.base ?? cameraRef.current;
+const cur = transientCamRef.current?.cam ?? cameraRef.current;
+const zoom = Math.min(3, Math.max(MIN_ZOOM, cur.zoom * Math.exp(-e.deltaY * 0.0016)));
+const bx = (sx - cur.x) / cur.zoom;
+const by = (sy - cur.y) / cur.zoom;
+applyTransientCam({ zoom, x: sx - bx * zoom, y: sy - by * zoom }, base);
+if (wheelCommitRef.current) window.clearTimeout(wheelCommitRef.current);
+wheelCommitRef.current = window.setTimeout(() => commitTransientCam(), 180);
 };
 wrap.addEventListener("wheel", onWheel, { passive: false});
 return () => wrap.removeEventListener("wheel", onWheel);
-}, [activeBoardId]);
+}, [activeBoardId, applyTransientCam, commitTransientCam]);
 
 const onBoardPointerDown = (e: React.PointerEvent) => {
 if (!board || (e.pointerType === "mouse" && e.button!== 0 && e.button!== 1)) return;
@@ -1279,24 +1488,29 @@ const dist = Math.hypot(p1.x - p2.x, p1.y - p2.y);
 const center = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2};
 const startDist = drag.pinchDist?? dist;
 const startCenter = drag.pinchCenter?? center;
-const zoom = Math.min(3, Math.max(0.12, drag.camStart.zoom * (dist / Math.max(startDist, 1))));
+const zoom = Math.min(3, Math.max(MIN_ZOOM, drag.camStart.zoom * (dist / Math.max(startDist, 1))));
 const bx = (startCenter.x - drag.camStart.x) / drag.camStart.zoom;
 const by = (startCenter.y - drag.camStart.y) / drag.camStart.zoom;
-setCamera({ zoom, x: center.x - bx * zoom, y: center.y - by * zoom});
+applyTransientCam({ zoom, x: center.x - bx * zoom, y: center.y - by * zoom }, drag.camStart);
 return;
 }
 
 const bp = toBoard(sp);
 switch (drag.kind) {
 case "pan":
-setCamera({
+applyTransientCam({
 ...drag.camStart,
 x: drag.camStart.x + (sp.x - drag.startScreen.x),
 y: drag.camStart.y + (sp.y - drag.startScreen.y),
-});
+}, drag.camStart);
 break;
 case "move": {
 if (!drag.orig) break;
+const pane = chatPaneRef.current?.getBoundingClientRect();
+const overChat = !!pane && e.clientX >= pane.left && e.clientX <= pane.right && e.clientY >= pane.top && e.clientY <= pane.bottom && window.innerWidth >= 700;
+const dockChat = document.querySelector(".dock-chat")?.getBoundingClientRect();
+const overDock = !!dockChat && e.clientX >= dockChat.left - 12 && e.clientX <= dockChat.right + 12 && e.clientY >= dockChat.top - 24 && e.clientY <= dockChat.bottom + 12;
+setDropChatHot(overChat || overDock);
 const dx = bp.x - drag.startBoard.x;
 const dy = bp.y - drag.startBoard.y;
 const orig = drag.orig;
@@ -1358,8 +1572,19 @@ break;
 
 const onBoardPointerUp = (e: React.PointerEvent) => {
 pointersRef.current.delete(e.pointerId);
+if (dropChatHot && dragRef.current?.kind === "move" && dragRef.current.orig) {
+const orig = dragRef.current.orig;
+setElements((els) => els.map((x) => (x.id === orig.id ? orig : x)));
+elementToStaging(orig);
+setDropChatHot(false);
+dragRef.current = null;
+setDraft(null); setCropRect(null);
+return;
+}
+setDropChatHot(false);
 const drag = dragRef.current;
 if (pointersRef.current.size > 0) return;
+commitTransientCam();
 dragRef.current = null;
 if (!drag ||!board) return;
 
@@ -1544,6 +1769,21 @@ showNotice("截图失败");
 
   const [testResult, setTestResult] = useState("");
   const [testing, setTesting] = useState(false);
+  const [modelList, setModelList] = useState<string[]>([]);
+  const [modelListMsg, setModelListMsg] = useState("");
+  const [loadingModels, setLoadingModels] = useState(false);
+  const fetchModelList = async () => {
+    if (!settings.baseUrl.trim()) { setModelListMsg("先填 Base URL，再获取模型列表"); return; }
+    setLoadingModels(true); setModelListMsg("");
+    try {
+      const r = await api.listModels({ config: { baseUrl: settings.baseUrl, apiKey: settings.apiKey, model: settings.model, temperature: settings.temperature } });
+      setModelList(r.models);
+      setModelListMsg(r.message);
+    } catch (e) {
+      setModelList([]);
+      setModelListMsg(`获取模型列表失败：${e instanceof Error ? e.message : String(e)}。也可以手动填模型名。`);
+    } finally { setLoadingModels(false); }
+  };
   const testCustomApi = async () => {
     setTesting(true);
     setTestResult("");
@@ -1586,7 +1826,7 @@ showNotice("截图失败");
   // ---- element rendering ----
   const badge = (el: BoardEl) => (
     <span
-      style={{ fontSize: Math.max(9, Math.min(12, 11 * camera.zoom)) }}
+      style={{ fontSize: 11 * camera.zoom }}
       className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-px font-semibold ${
         el.author === "user" ? "bg-red-100 text-[var(--red)] dark:bg-red-950" : "bg-[var(--accent-soft)] text-[var(--accent)]"
       }`}
@@ -1664,7 +1904,7 @@ showNotice("截图失败");
     // rasterized at its final size, so it stays sharp at every zoom.
     const z = camera.zoom;
     const sx = Math.round(el.x * z), sy = Math.round(el.y * z);
-    const sw = Math.max(24, Math.round(el.w * z)), sh = Math.max(20, Math.round(el.h * z));
+    const sw = el.w * z, sh = el.h * z;
     if (el.type === "text") {
       return (
         <div
@@ -1722,15 +1962,15 @@ showNotice("截图失败");
           title="拖动移动 · 双击编辑内容"
           onDoubleClick={() => openEditor(el)}
           className="flex shrink-0 cursor-move items-center gap-2 border-b border-[var(--border)] bg-black/[0.03] px-3 select-none dark:bg-white/[0.04]"
-          style={{ touchAction: "none", height: Math.max(28, Math.min(46, 38 * z)) }}
+          style={{ touchAction: "none", height: 38 * z }}
         >
           {badge(el)}
-          <span className="font-hand min-w-0 flex-1 truncate font-bold" style={{ fontSize: Math.max(11, Math.min(18, 15 * z)) }}>
+          <span className="font-hand min-w-0 flex-1 truncate font-bold" style={{ fontSize: 15 * z }}>
             {el.title ?? (el.type === "html" ? "交互演示" : el.type === "image" ? "图片" : el.type === "document" ? "文档" : "板书")}
           </span>
           {el.type === "html" && (
             <>
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-100 px-1.5 py-px font-semibold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300" style={{ fontSize: Math.max(9, Math.min(12, 11 * z)) }}>
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-100 px-1.5 py-px font-semibold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300" style={{ fontSize: 11 * z }}>
                 <MousePointerClick size={12} /> 可互动
               </span>
               <button
@@ -1738,11 +1978,11 @@ showNotice("截图失败");
                 aria-label={htmlLockedId === el.id ? "解锁 HTML 组件，开始操作" : "锁定 HTML 组件，以便拖动画布"}
                 title={htmlLockedId === el.id ? "解锁后可拖滑杆/点选" : "锁定后手指/鼠标可穿过它拖动画布"}
                 className="rounded-md px-2 py-0.5 font-medium text-[var(--accent)] hover:bg-black/5"
-                style={{ fontSize: Math.max(10, Math.min(13, 12 * z)), minHeight: 0, minWidth: 0 }}
+                style={{ fontSize: 12 * z, minHeight: 0, minWidth: 0 }}
                 onPointerDown={(e) => e.stopPropagation()}
-                onClick={() => setHtmlLockedId(htmlLockedId === el.id ? null : el.id)}
+                onClick={() => setHtmlLockedId(htmlLockedId === el.id || htmlLockedId === `open:${el.id}` ? (htmlLockedId === `open:${el.id}` ? el.id : `open:${el.id}`) : el.id)}
               >
-                {htmlLockedId === el.id ? "点我操作" : "锁定"}
+                {htmlLockedId === el.id || (sw > window.innerWidth * 0.92 && sh > window.innerHeight * 0.8 && htmlLockedId !== `open:${el.id}`) ? "点我操作" : "锁定"}
               </button>
             </>
           )}
@@ -1756,28 +1996,30 @@ showNotice("截图失败");
           ) : el.type === "html" ? (
             <iframe
               ref={(node) => {
-                if (node) htmlFrameRefs.current.set(el.id, node);
-                else htmlFrameRefs.current.delete(el.id);
+                const key = `${board?.id ?? 0}:${el.id}`;
+                if (node) htmlFrameRefs.current.set(key, node);
+                else { htmlFrameRefs.current.delete(key); htmlSrcRef.current.delete(key); }
               }}
               title={el.title ?? "HTML 演示"}
               sandbox="allow-scripts"
               srcDoc={(() => {
                 const content = el.content ?? "";
-                const cached = htmlSrcRef.current.get(el.id);
+                const key = `${board?.id ?? 0}:${el.id}`;
+                const cached = htmlSrcRef.current.get(key);
                 if (cached && cached.content === content) return cached.src;
-                const src = wrapInteractiveHtml(content, z);
-                htmlSrcRef.current.set(el.id, { content, src });
+                const src = wrapInteractiveHtml(content, z, el.state);
+                htmlSrcRef.current.set(key, { content, src });
                 return src;
               })()}
               onLoad={() => postZoomToFrames(camera.zoom)}
               className="block h-full w-full border-0 bg-white"
-              style={{ pointerEvents: htmlLockedId === el.id ? "none" : "auto" }}
+              style={{ pointerEvents: htmlLockedId === el.id || (sw > window.innerWidth * 0.92 && sh > window.innerHeight * 0.8 && htmlLockedId !== `open:${el.id}`) ? "none" : "auto" }}
             />
           ) : (
             <div
               ref={measureCardBody}
-              data-measure-id={el.id}
-              style={{ fontSize: 15 * z, padding: `${Math.round(12 * z)}px ${Math.round(16 * z)}px` }}
+              data-measure-id={el.id} data-measure-len={(el.content ?? "").length}
+              style={{ fontSize: 15 * z, padding: `${12 * z}px ${16 * z}px` }}
             >
               <Markdown text={el.content ?? ""} className="text-[var(--text)]" />
             </div>
@@ -1950,7 +2192,7 @@ aria-pressed={layer === v}
                 <ImagePlus size={17} /><span className="hidden lg:inline">贴图/文档</span>
               </button>
               <input
-                ref={boardFileRef} type="file" multiple accept="image/*,.txt,.md,.csv,.json" className="hidden"
+                ref={boardFileRef} type="file" multiple accept="image/*,.txt,.md,.csv,.json,.pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" className="hidden"
                 aria-label="选择要贴到白板的文件"
                 onChange={(e) => { if (e.target.files) void placeFilesOnBoard(e.target.files); e.target.value = ""; }}
               />
@@ -2088,9 +2330,11 @@ aria-pressed={layer === v}
             onPointerDown={onBoardPointerDown}
             onPointerMove={onBoardPointerMove}
             onPointerUp={onBoardPointerUp}
-            onPointerCancel={()=>{pointersRef.current.clear();dragRef.current=null;setDraft(null);setCropRect(null);}}
+            onPointerCancel={()=>{pointersRef.current.clear();dragRef.current=null;setDraft(null);setCropRect(null);setDropChatHot(false);commitTransientCam();}}
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {
+              const msgId = e.dataTransfer.getData("application/x-mozhi-msg");
+              if (msgId) { e.preventDefault(); const m = messages.find((x) => x.id === msgId); if (m) messageToBoard(m); return; }
               e.preventDefault();
               if (e.dataTransfer.files.length) {
                 void placeFilesOnBoard(e.dataTransfer.files, toBoard(screenPt(e as unknown as React.PointerEvent)));
@@ -2098,8 +2342,9 @@ aria-pressed={layer === v}
             }}
           >
             <div
+              ref={boardLayerRef}
               className="absolute top-0 left-0 h-0 w-0"
-              style={{ transform: `translate(${Math.round(camera.x)}px, ${Math.round(camera.y)}px)` }}
+              style={{ transform: `translate(${Math.round(camera.x)}px, ${Math.round(camera.y)}px)`, transformOrigin: "0 0", willChange: "transform" }}
             >
               {visibleElements.filter((e) => e.type !== "shape" && e.type !== "path").map(renderCard)}
               <svg
@@ -2181,6 +2426,21 @@ aria-pressed={layer === v}
                   className="selection-primary">
                   <Sparkles size={14} /> 问 AI 这里
                 </button>
+                <button type="button" aria-label="发到对话" title="加入备选区发给 AI"
+                  className="selection-action"
+                  onClick={() => elementToStaging(selected)}>
+                  <Send size={14} /> 发到对话
+                </button>
+                <button type="button" aria-label="缩小这张卡" title="把这张卡缩小一半"
+                  className="selection-action"
+                  onClick={() => setElements((els) => els.map((x) => x.id === selected.id ? { ...x, w: Math.max(160, x.w / 2), h: Math.max(110, x.h / 2), autoH: false } : x))}>
+                  缩小
+                </button>
+                <button type="button" aria-label="收起这张卡" title="收成小卡，不占画布"
+                  className="selection-action"
+                  onClick={() => setElements((els) => els.map((x) => x.id === selected.id ? { ...x, w: Math.min(x.w, 300), h: Math.min(x.h, 200), autoH: false } : x))}>
+                  收起
+                </button>
                 <button type="button" aria-label="编辑选中内容" title="编辑内容"
                   className="selection-action"
                   onClick={() => openEditor(selected)}>
@@ -2225,7 +2485,7 @@ aria-pressed={layer === v}
         {/* ---------- chat pane ---------- */}
         <section
           ref={chatPaneRef}
-          className={`chat-pane ${visibleChat ? "" : "chat-closed"}`}
+          className={`chat-pane ${visibleChat ? "" : "chat-closed"} ${dropChatHot ? "drop-hot" : ""}`}
 data-layout={effectiveLayout}
           aria-label="AI 对话区"
         >
@@ -2237,7 +2497,7 @@ data-layout={effectiveLayout}
             </button>
           )}
           <div className="float-bar"><div className="float-drag" onPointerDown={dragFloat("move")}><MessageSquareText size={16}/> AI 对话小窗（拖动移动）</div><button type="button" aria-label={floatFull ? "还原小窗大小" : "展开小窗接近全屏"} title={floatFull ? "还原小窗" : "展开接近全屏"} className="ui-icon" onClick={toggleFloatFull}><Maximize size={16}/></button><button type="button" aria-label="最小化小窗" className="ui-icon" onClick={()=>setFloatMin(true)}><Minimize size={17}/></button><div className="float-resize" aria-label="拖动缩放小窗" onPointerDown={dragFloat("resize")}>↘</div></div>
-          <div className="chat-grip" role="button" aria-label="拖动调整对话高度，拖满接近全屏，拖到最下收起不挡白板，双击切换大小" title="拖动调整高度，拖满接近全屏，拖到最下收起；双击切换大小" onPointerDown={(e)=>{e.preventDefault();const y0=e.clientY,r0=chatRatio;let moved=false;setGripDragging(true);const mv=(ev:PointerEvent)=>{if(Math.abs(ev.clientY-y0)>3)moved=true;setChatRatio(Math.min(.97,Math.max(0,r0+(y0-ev.clientY)/window.innerHeight)));};const up=()=>{window.removeEventListener("pointermove",mv);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",up);setGripDragging(false);if(!moved){const now=Date.now();if(now-gripTapRef.current<400){gripTapRef.current=0;setChatRatio((r)=>r<=0.02?0.42:r<0.53?0.65:r<0.9?0.97:0.42);}else{gripTapRef.current=now;if(r0<=0.02)setChatRatio(0.42);}}else if(moved)setChatRatio((r)=>{if(r<0.14)return 0;if(r>=0.9)return 0.97;const stop=[0.28,0.42,0.65].find((x)=>Math.abs(x-r)<0.035);return stop??r;});};window.addEventListener("pointermove",mv);window.addEventListener("pointerup",up);window.addEventListener("pointercancel",up);}}><span className="chat-grip-label">对话已收起 · 点一下展开</span></div>
+          <div className="chat-grip" role="button" aria-label="拖动调整对话高度，拖满接近全屏，拖到最下收起不挡白板，双击切换大小" title="拖动调整高度，拖满接近全屏，拖到最下收起；双击切换大小" onPointerDown={(e)=>{e.preventDefault();const y0=e.clientY,r0=chatRatio;let moved=false;setGripDragging(true);let raf=0;const mv=(ev:PointerEvent)=>{if(Math.abs(ev.clientY-y0)>3)moved=true;const v=Math.min(.97,Math.max(0,r0+(y0-ev.clientY)/window.innerHeight));cancelAnimationFrame(raf);raf=requestAnimationFrame(()=>setChatRatio(v));};const up=()=>{window.removeEventListener("pointermove",mv);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",up);setGripDragging(false);if(!moved){const now=Date.now();if(now-gripTapRef.current<400){gripTapRef.current=0;setChatRatio((r)=>r<=0.02?0.42:r<0.53?0.65:r<0.9?0.97:0.42);}else{gripTapRef.current=now;if(r0<=0.02)setChatRatio(0.42);}}else if(moved)setChatRatio((r)=>{if(r<0.14)return 0;if(r>=0.9)return 0.97;const stop=[0.28,0.42,0.65].find((x)=>Math.abs(x-r)<0.035);return stop??r;});};window.addEventListener("pointermove",mv);window.addEventListener("pointerup",up);window.addEventListener("pointercancel",up);}}><span className="chat-grip-label">对话已收起 · 点一下展开</span></div>
           <div className="chat-header">
             <button type="button" aria-label="历史会话" title="历史会话"
               className="ui-icon"
@@ -2335,6 +2595,12 @@ className={`message-bubble ${
                       }}>
                       {copiedId === m.id ? <Check size={12} /> : <Copy size={12} />}
                       {copiedId === m.id ? "已复制" : "复制"}
+                    </button>
+                    <button type="button" aria-label="放到白板" title="放到白板（也可拖到白板）" draggable
+                      className="message-action"
+                      onDragStart={(e) => { e.dataTransfer.setData("application/x-mozhi-msg", m.id); e.dataTransfer.effectAllowed = "copy"; }}
+                      onClick={() => messageToBoard(m)}>
+                      <LayoutGrid size={12} /> 放到白板
                     </button>
                     {m.role === "assistant" && (
                       <button
@@ -2436,7 +2702,7 @@ className={`message-bubble ${
                 <Paperclip size={19} />
               </button>
               <input
-                ref={attachInputRef} type="file" multiple accept="image/*,.txt,.md,.csv,.json" className="hidden"
+                ref={attachInputRef} type="file" multiple accept="image/*,.txt,.md,.csv,.json,.pdf,.docx,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document" className="hidden"
                 aria-label="选择图片或文档"
                 onChange={(e) => { if (e.target.files) void addChatFiles(e.target.files); e.target.value = ""; }}
               />
@@ -2476,12 +2742,37 @@ className={`message-bubble ${
         </section>
       </div>
 
+      {staged.length > 0 && (
+        <div className="staging-bar" role="region" aria-label="附件备选区">
+          <div className="staging-head">
+            <span>备选区（{staged.length}）</span>
+            <button type="button" onClick={() => stagedToBoard(staged.filter((x) => x.selected).map((x) => x.id))}>选中放到白板</button>
+            <button type="button" onClick={() => stagedToChat(staged.filter((x) => x.selected).map((x) => x.id))}>选中发到对话</button>
+            <button type="button" aria-label="清空备选区" onClick={() => setStaged([])}>清空</button>
+          </div>
+          <div className="staging-list">
+            {staged.map((x) => (
+              <div key={x.id} className="staging-item">
+                <label>
+                  <input type="checkbox" aria-label={`选中 ${x.name}`} checked={x.selected} disabled={x.status !== "ready"}
+                    onChange={(e) => setStaged((prev) => prev.map((y) => y.id === x.id ? { ...y, selected: e.target.checked } : y))} />
+                  <span className="staging-name">{x.name}</span>
+                </label>
+                <span className="staging-status">{x.status === "parsing" ? "解析中…" : x.status === "error" ? `失败：${x.error}` : x.truncated ? "已解析（太长已截断）" : "已解析"}</span>
+                <button type="button" disabled={x.status !== "ready"} onClick={() => stagedToBoard([x.id])}>放到白板</button>
+                <button type="button" disabled={x.status !== "ready"} onClick={() => stagedToChat([x.id])}>发到对话</button>
+                <button type="button" aria-label={`删除备选 ${x.name}`} onClick={() => setStaged((prev) => prev.filter((y) => y.id !== x.id))}>删除</button>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
       {immersive&&<button type="button" aria-label="退出全屏" title="退出全屏（Esc）" className="immersive-exit" onClick={()=>setImmersive(false)}><Minimize size={17}/>退出全屏</button>}
       {portraitLayout==="floating"&&floatMin&&<button type="button" aria-label="打开对话小窗" className="float-bubble" style={{left:floatRect.x,top:floatRect.y,display:"grid",position:"fixed"}} onClick={()=>setFloatMin(false)}><MessageSquareText size={24}/>{thinking&&<span className="activity-dot"/>}</button>}
       {/* mobile portrait tabs */}
       <nav className="mobile-tabs" aria-label="白板与对话排版"><div className="dock-inner">
         <button type="button" className="dock-button" data-active={tab==="board"&&(!chatOpen||chatCollapsed)} onClick={()=>{setChatOpen(false);setTab("board");}}>白板</button>
-        <button type="button" className="dock-button dock-chat" data-active={chatOpen&&!chatCollapsed} onClick={openChat}>对话{thinking&&<span className="activity-dot"/>}</button>
+        <button type="button" className={`dock-button dock-chat ${dropChatHot ? "drop-hot" : ""}`} data-active={chatOpen&&!chatCollapsed} onClick={openChat}>对话{thinking&&<span className="activity-dot"/>}</button>
         <span className="dock-divider" aria-hidden="true" />
         <button type="button" className="dock-button dock-layout" aria-expanded={layoutMenu} aria-label={`排版，当前${LAYOUTS.find(l=>l[0]===portraitLayout)?.[1] ?? ""}`} title={`排版 · ${LAYOUTS.find(l=>l[0]===portraitLayout)?.[1] ?? ""}`} onClick={()=>setLayoutMenu(!layoutMenu)}><LayoutGrid size={15}/>排版<ChevronUp size={13} className="dock-chevron"/></button>
         <button type="button" className="dock-button dock-utility" aria-label={(isFullscreen||immersive)?"退出全屏":"全屏"} title={(isFullscreen||immersive)?"退出全屏":"全屏"} onClick={()=>void toggleFullscreen()}>{(isFullscreen||immersive)?<Minimize size={18}/>:<Maximize size={18}/>}</button>
@@ -2679,6 +2970,24 @@ className={`message-bubble ${
                         placeholder="gpt-4o-mini"
                         className="w-full rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2.5 outline-none focus:border-[var(--accent)]" />
                     </label>
+                    <div>
+                      <button type="button" onClick={() => void fetchModelList()} disabled={loadingModels}
+                        className="w-full rounded-xl border border-[var(--border)] py-2.5 font-semibold disabled:opacity-50">
+                        {loadingModels ? "获取模型列表中…" : "获取模型列表"}
+                      </button>
+                      {modelListMsg && <p role="status" className="mt-2 rounded-xl bg-black/[0.04] px-3 py-2.5 dark:bg-white/[0.06]">{modelListMsg}</p>}
+                      {modelList.length > 0 && (
+                        <div className="mt-2 max-h-48 overflow-y-auto rounded-xl border border-[var(--border)]">
+                          {modelList.map((m) => (
+                            <button key={m} type="button" aria-label={`选择模型 ${m}`}
+                              onClick={() => { setSettings((st) => ({ ...st, model: m })); setModelListMsg(`已选模型：${m}`); }}
+                              className={`block w-full px-3 py-2 text-left ${settings.model === m ? "bg-[var(--accent-soft)] font-semibold text-[var(--accent)]" : "hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"}`}>
+                              {m}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                     <label className="block">
                       <span className="mb-1 block text-[var(--dim)]">温度 {settings.temperature.toFixed(1)}</span>
                       <input aria-label="温度" type="range" min={0} max={1.5} step={0.1} value={settings.temperature}
@@ -2711,6 +3020,13 @@ className={`message-bubble ${
                     试听一句
                   </button>
                 </div>
+                {isApp ? (
+                <div className="settings-install">
+                  <div className="settings-install-icon"><Smartphone size={20}/></div>
+                  <div className="min-w-0 flex-1"><div className="font-semibold">墨知 App</div>
+                  <div className="text-[var(--dim)]">当前版本 {appVersion || "1.5"}，白板数据存在这台设备里，离线也能看已有白板</div></div>
+                </div>
+                ) : (
                 <div className="settings-install">
                   <div className="settings-install-icon"><Smartphone size={20}/></div>
                   <div className="min-w-0 flex-1"><div className="font-semibold">下载 App / 安装到桌面</div>
@@ -2718,6 +3034,7 @@ className={`message-bubble ${
                   {installPrompt?<button type="button" className="ui-primary" onClick={async()=>{await installPrompt.prompt();setInstallPrompt(null);}}>安装</button>:<a className="ui-primary shrink-0 rounded-xl px-3 py-2.5 text-sm font-semibold whitespace-nowrap" href="https://board.slpd.club/" target="_blank" rel="noreferrer">打开网页版安装</a>}
                   <a className="shrink-0 rounded-xl border border-[var(--border)] px-3 py-2.5 text-sm font-semibold whitespace-nowrap" href="https://board.slpd.club/boardtutor.apk" download>安卓 APK 直接下载</a>
                 </div>
+                )}
               </div>
             )}
 

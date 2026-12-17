@@ -65,7 +65,7 @@ function parseBoardJson(json: string): { elements: BoardEl[]; camera: Camera } {
     const data = JSON.parse(json) as { elements?: BoardEl[]; camera?: Camera };
     const finite=(v:unknown,d:number)=>typeof v==="number"&&Number.isFinite(v)?v:d;
     const seen=new Set<string>();
-    const elements=(Array.isArray(data.elements)?data.elements:[]).slice(0,1500).filter((e)=>e&&typeof e.id==="string"&&!seen.has(e.id)&&seen.add(e.id)).map((e)=>({...e,x:finite(e.x,0),y:finite(e.y,0),w:Math.min(4000,Math.max(6,finite(e.w,300))),h:Math.min(4000,Math.max(6,finite(e.h,200))),content:typeof e.content==="string"?e.content.slice(0,30000):undefined,points:Array.isArray(e.points)?e.points.slice(0,5000).filter((p)=>Number.isFinite(p?.x)&&Number.isFinite(p?.y)):undefined,author:e.author==="user"?"user" as const:"ai" as const}));
+    const elements=(Array.isArray(data.elements)?data.elements:[]).filter((e)=>e&&typeof e.id==="string"&&!seen.has(e.id)&&seen.add(e.id)).map((e)=>({...e,x:finite(e.x,0),y:finite(e.y,0),w:Math.min(4000,Math.max(6,finite(e.w,300))),h:Math.min(4000,Math.max(6,finite(e.h,200))),content:typeof e.content==="string"?e.content.slice(0,30000):undefined,points:Array.isArray(e.points)?e.points.slice(0,5000).filter((p)=>Number.isFinite(p?.x)&&Number.isFinite(p?.y)):undefined,author:e.author==="user"?"user" as const:"ai" as const}));
     const cam=data.camera;
     return { elements, camera:{x:finite(cam?.x,24),y:finite(cam?.y,24),zoom:Math.min(MAX_ZOOM,Math.max(MIN_ZOOM,finite(cam?.zoom,1.15)))} };
   } catch {
@@ -186,6 +186,7 @@ export function App() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [immersive, setImmersive] = useState(false);
   const [deletingIds, setDeletingIds] = useState<Set<BoardEl["id"]>>(() => new Set());
+const eraserPendingRef = useRef<Set<string>>(new Set());
   const [deleteTimers] = useState(() => new Map<BoardEl["id"], number>());
 
   useEffect(() => {
@@ -299,7 +300,7 @@ export function App() {
   } | null>(null);
   // One-step undo for destructive board changes (user delete/clear/edit
   // and AI delete/update/clear), so 删改 is never a one-way door.
-  const [undoSnapshot, setUndoSnapshot] = useState<{ boardId: number; elements: BoardEl[]; label: string } | null>(null);
+  const [undoSnapshot, setUndoSnapshot] = useState<{ boardId: number; elements: BoardEl[]; label: string; extra?: { boardId: number; elements: BoardEl[] }[] } | null>(null);
   useEffect(() => {
     if (!undoSnapshot) return;
     const t = window.setTimeout(() => setUndoSnapshot(null), 12000);
@@ -473,6 +474,7 @@ export function App() {
   useEffect(() => {
     const data = sessionQuery.data;
     if (!data || loadedSessionRef.current === data.id) return;
+    if (loadedSessionRef.current !== null) flushBoardSaves(boardsRef.current);
     loadedSessionRef.current = data.id;
     setSessionTitle(data.title);
     const loaded = data.boards.map((b) => ({ id: b.id, name: b.name, ...parseBoardJson(b.boardJson) }));
@@ -492,21 +494,45 @@ export function App() {
   }, [sessionQuery.data]);
 
   // ---- board persistence (debounced, per changed board) ----
+  // 待保存快照按白板独立维护：切会话/退出前强制 flush，连续编辑最多等 3 秒，
+  // 保存失败明确提示（不再假装保存成功）。
+  const saveFailNoticeRef = useRef(0);
+  const flushBoardSaves = useCallback((boardsToSave?: BoardState[]) => {
+    for (const b of boardsToSave ?? boardsRef.current) {
+      const json = JSON.stringify({ elements: b.elements, camera: b.camera });
+      if (savedBoardRef.current.get(b.id) === json) continue;
+      if (json.length > 1_900_000) {
+        if (Date.now() - saveFailNoticeRef.current > 15000) {
+          saveFailNoticeRef.current = Date.now();
+          showNotice("这块白板太大了（图片太多），保存不了。导出备份后拆一块新白板继续。");
+        }
+        continue;
+      }
+      savedBoardRef.current.set(b.id, json);
+      void api.saveBoard({ id: b.id, boardJson: json }).catch(() => {
+        savedBoardRef.current.delete(b.id);
+        if (Date.now() - saveFailNoticeRef.current > 15000) {
+          saveFailNoticeRef.current = Date.now();
+          showNotice("白板保存失败，修改还在当前页面，先别关。检查网络/存储后随便动一下白板会重试。");
+        }
+      });
+    }
+  }, [showNotice]);
+  const dirtySinceRef = useRef(0);
   useEffect(() => {
     if (loadedSessionRef.current === null) return;
-    const timer = window.setTimeout(() => {
-      for (const b of boardsRef.current) {
-        const json = JSON.stringify({ elements: b.elements, camera: b.camera });
-        if (savedBoardRef.current.get(b.id) !== json) {
-          savedBoardRef.current.set(b.id, json);
-          void api.saveBoard({ id: b.id, boardJson: json }).catch(() => {
-            savedBoardRef.current.delete(b.id);
-          });
-        }
-      }
-    }, 800);
+    if (!dirtySinceRef.current) dirtySinceRef.current = Date.now();
+    const wait = Math.max(50, Math.min(800, 3000 - (Date.now() - dirtySinceRef.current)));
+    const timer = window.setTimeout(() => { dirtySinceRef.current = 0; flushBoardSaves(); }, wait);
     return () => window.clearTimeout(timer);
-  }, [boards]);
+  }, [boards, flushBoardSaves]);
+  useEffect(() => {
+    const flush = () => flushBoardSaves();
+    const onVis = () => { if (document.visibilityState === "hidden") flushBoardSaves(); };
+    window.addEventListener("pagehide", flush);
+    document.addEventListener("visibilitychange", onVis);
+    return () => { window.removeEventListener("pagehide", flush); document.removeEventListener("visibilitychange", onVis); };
+  }, [flushBoardSaves]);
 
   const updateBoard = useCallback((boardId: number, fn: (b: BoardState) => BoardState) => {
     setBoards((prev) => prev.map((b) => (b.id === boardId ? fn(b) : b)));
@@ -548,6 +574,7 @@ export function App() {
     setEditDraft((cur) => (cur?.id === id ? null : cur));
     const timer = window.setTimeout(() => {
       deleteTimers.delete(id);
+      eraserPendingRef.current.delete(id);
       setElements((els) => els.filter((x) => x.id !== id));
       setDeletingIds((prev) => {
         const next = new Set(prev);
@@ -598,7 +625,7 @@ export function App() {
       };
     }));
     setEditDraft(null);
-    showNotice("已保存修改");
+    showNotice("修改已应用，正在保存");
   }, [editDraft, elements, setElements, showNotice, snapshotForUndo]);
 
   const fitCamera = useCallback(
@@ -750,30 +777,28 @@ export function App() {
 
 // ---- AI ops application (with multi-board switching) ----
 const applyAiOps = useCallback(
-async (ops: BoardOp[]): Promise<LandingReport> => {
+async (ops: BoardOp[], opts?: { targetBoardId?: number; sessionId?: number }): Promise<LandingReport> => {
 const report: LandingReport = { added: [], touched: [], deleted: [], missedIds: [], cleared: false };
-if (!activeSessionId) return report;
+const sessionId = opts?.sessionId ?? activeSessionId;
+if (!sessionId) return report;
 let currentBoards = boardsRef.current;
-let targetId = activeBoardId?? currentBoards[0]?.id;
-if (targetId === undefined) return report;
-if (ops.some((o) => o.op === "delete" || o.op === "clear" || o.op === "update")) {
-const target = currentBoards.find((b) => b.id === targetId);
-if (target) setUndoSnapshot({ boardId: target.id, elements: target.elements, label: "AI 删改了白板内容" });
-}
+let targetId: number | null = opts?.targetBoardId ?? activeBoardId ?? currentBoards[0]?.id ?? null;
+if (targetId === null) return report;
 let segment: BoardOp[] = [];
 let lastFocus: { x: number; y: number; w: number; h: number} | null = null;
 let focusBoardId = targetId;
-
+// 跨板删改：每块实际被改的板在首次修改前各存一份快照，撤销一次全恢复
+const undoBoards = new Map<number, BoardEl[]>();
 const flush = () => {
-if (!segment.length || targetId === undefined) return;
+if (!segment.length) return;
+if (targetId === null) { segment = []; return; } // 切板失败段：整段丢弃，绝不回退原板执行 clear/delete
 const tid = targetId;
+const destructive = segment.some((o) => o.op === "delete" || o.op === "clear" || o.op === "update");
 currentBoards = currentBoards.map((b) => {
-if (b.id!== tid) return b;
+if (b.id !== tid) return b;
+if (destructive && !undoBoards.has(tid)) undoBoards.set(tid, b.elements);
 const result = applyOps(b.elements, segment);
-if (result.focus) {
-lastFocus = result.focus;
-focusBoardId = tid;
-}
+if (result.focus) { lastFocus = result.focus; focusBoardId = tid; }
 report.added.push(...result.report.added);
 report.touched.push(...result.report.touched);
 report.deleted.push(...result.report.deleted);
@@ -783,7 +808,6 @@ return {...b, elements: result.elements};
 });
 segment = [];
 };
-
 for (const op of ops) {
 const switchName = op.op === "switch_board" ? (op.board ?? "").trim() : "";
 if (switchName) {
@@ -794,16 +818,14 @@ if (existing) {
 targetId = existing.id;
 } else {
 try {
-const created = await api.createBoard({ sessionId: activeSessionId, name});
-const nb: BoardState = {
-id: created.id, name: created.name, elements: [],
-camera: { x: 60, y: 40, zoom: 1},
-};
+const created = await api.createBoard({ sessionId, name});
+const nb: BoardState = { id: created.id, name: created.name, elements: [], camera: { x: 60, y: 40, zoom: 1} };
 currentBoards = [...currentBoards, nb];
 savedBoardRef.current.set(nb.id, JSON.stringify({ elements: [], camera: nb.camera}));
 targetId = nb.id;
 } catch {
-showNotice(`新建白板「${name}」失败，内容先放当前白板`);
+targetId = null;
+showNotice(`新建白板「${name}」失败，这段内容没往原白板上写`);
 }
 }
 } else {
@@ -811,9 +833,14 @@ segment.push(op);
 }
 }
 flush();
+if (undoBoards.size) {
+const entries = [...undoBoards.entries()].map(([boardId, elements]) => ({ boardId, elements }));
+const [first, ...rest] = entries;
+if (first) setUndoSnapshot({ boardId: first.boardId, elements: first.elements, label: "AI 删改了白板内容", extra: rest });
+}
 setBoards(currentBoards);
 boardsRef.current = currentBoards;
-if (targetId!== undefined) setActiveBoardId(targetId);
+if (targetId !== null) setActiveBoardId(targetId);
 if (lastFocus) {
 const rect = lastFocus;
 window.setTimeout(() => fitCamera(rect, focusBoardId, true), 60);
@@ -837,6 +864,9 @@ showNotice("还没填 API，先去设置里填 Base URL、Key 和模型");
 setPanel("settings");
 return;
 }
+const sendSessionId = activeSessionId;
+const sendBoardId = board.id;
+const stillHere = () => loadedSessionRef.current === sendSessionId;
 const focus = opts?.focus!== undefined? opts.focus: focusEl;
 const docText = atts
 .filter((a): a is Extract<Attachment, { kind: "doc"}> => a.kind === "doc")
@@ -882,11 +912,12 @@ boardSummary: summaryOf(board),
 focusContext: focus? focusContext(focus, board.elements): undefined,
 config: chatConfig,
 });
+if (!stillHere()) { showNotice("刚才那轮回复已存进原来的会话，切回去能看到"); return; }
 setMessages((prev) => [
 ...prev,
 { id: newId("msg"), role: "assistant", content: result.reply, imageUrls: []},
 ]);
-const report = await applyAiOps(result.boardOps as BoardOp[]);
+const report = await applyAiOps(result.boardOps as BoardOp[], { targetBoardId: sendBoardId, sessionId: sendSessionId });
 // 板书落地校验：要求了互动/板书却没真落到白板（或回复声称落了其实没有、
 // 操作指向不存在的元素）时，自动追问一轮让 AI 补上，不用学生再催。
 const wantInteractive = wantsInteractive(message);
@@ -923,7 +954,8 @@ boardSummary: summaryOf(landedBoard),
 config: chatConfig,
 persistUser: false,
 });
-const retryReport = await applyAiOps(retry.boardOps as BoardOp[]);
+if (!stillHere()) return;
+const retryReport = await applyAiOps(retry.boardOps as BoardOp[], { targetBoardId: landedBoard.id, sessionId: sendSessionId });
 const stillBad = validateLanding(retryReport, {
 wantInteractive,
 wantBoard: wantsBoard(message),
@@ -959,6 +991,7 @@ content: "⚠️ 刚才那轮没落到白板上，自动重试也失败了。再
 if (settings.autoSpeak) speak(spoken);
 void queryClient.invalidateQueries({ queryKey: ["sessions"]});
 } catch (e) {
+if (!stillHere()) return;
 const errText = e instanceof Error? e.message: "发送失败，再试一次";
 setMessages((prev) => [
 ...prev,
@@ -984,10 +1017,12 @@ if (el && messages.length) el.scrollTop = el.scrollHeight;
 // ---- attachments / uploads ----
 const addChatFiles = useCallback(
 async (files: FileList | File[]) => {
+const forSession = loadedSessionRef.current;
 for (const file of Array.from(files).slice(0, 4)) {
 try {
 if (file.type.startsWith("image/")) {
 const processed = await processImageFile(file);
+if (loadedSessionRef.current !== forSession) return;
 const att: Attachment = { kind: "image", name: file.name,...processed};
 setAttachments((prev) => [...prev, att].slice(0, 4));
 void api
@@ -1004,6 +1039,7 @@ a.kind === "image" && a.previewUrl === processed.previewUrl
 .catch(() => undefined);
 } else {
 const text = await file.text();
+if (loadedSessionRef.current !== forSession) return;
 setAttachments((prev) =>
 [...prev, { kind: "doc" as const, name: file.name, text: text.slice(0, 30000)}].slice(0, 4),
 );
@@ -1019,6 +1055,7 @@ showNotice(`文件「${file.name}」读取失败`);
 const placeFilesOnBoard = useCallback(
 async (files: FileList | File[], at?: Pt) => {
 if (!board) return;
+const forSession = loadedSessionRef.current;
 const view = viewRect();
 let offset = 0;
 for (const file of Array.from(files).slice(0, 4)) {
@@ -1028,6 +1065,7 @@ offset += 36;
 try {
 if (file.type.startsWith("image/")) {
 const processed = await processImageFile(file);
+if (loadedSessionRef.current !== forSession) return;
 const el: BoardEl = {
 id: newId("img"), type: "image", x, y, w: 440, h: 340,
 title: file.name, url: processed.previewUrl, author: "user",
@@ -1129,6 +1167,16 @@ pointersRef.current.set(e.pointerId, sp);
 (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
 
 if (pointersRef.current.size === 2) {
+// 双指缩放第一指可能已触发橡皮擦删除，取消这批待删除，别误删
+for (const id of eraserPendingRef.current) {
+const t = deleteTimers.get(id);
+if (t) { window.clearTimeout(t); deleteTimers.delete(id); }
+}
+if (eraserPendingRef.current.size) {
+const cancelIds = new Set(eraserPendingRef.current);
+setDeletingIds((prev) => new Set([...prev].filter((x) => !cancelIds.has(x))));
+eraserPendingRef.current.clear();
+}
 const pts = Array.from(pointersRef.current.values());
 const [p1, p2] = pts as [Pt, Pt];
 dragRef.current = {
@@ -1149,6 +1197,7 @@ const elId = elNode?.dataset.elId;
 const el = elId? elements.find((x) => x.id === elId): undefined;
 
 if (tool === "eraser" && el) {
+eraserPendingRef.current.add(el.id);
 deleteElement(el);
 return;
 }
@@ -1335,8 +1384,10 @@ setSelectedId(el.id);
 }
 if (drag.kind === "crop" && cropRect && cropRect.w > 24 && cropRect.h > 24) {
 const rect = cropRect;
+const cropSession = loadedSessionRef.current;
 void captureBoardImage(visibleElements, rect)
 .then((img) => {
+if (loadedSessionRef.current !== cropSession) return;
 setAttachments((prev) =>
 [...prev, { kind: "image" as const, name: "白板框选截图",...img}].slice(0, 4),
 );
@@ -1374,8 +1425,10 @@ if (!input.trim()) setInput("这里我没看懂，讲一下");
 };
 
 const screenshotWholeBoard = async () => {
+const shotSession = loadedSessionRef.current;
 try {
 const img = await captureBoardImage(visibleElements);
+if (loadedSessionRef.current !== shotSession) return;
 setAttachments((prev) =>
 [...prev, { kind: "image" as const, name: "白板截图",...img}].slice(0, 4),
 );
@@ -2199,7 +2252,7 @@ data-layout={effectiveLayout}
             </div>
             <button type="button" aria-label="新会话" title="新会话"
               className="ui-icon"
-              onClick={() => createSession.mutate()}>
+              onClick={() => { if (thinking) { showNotice("老师正在写，等这一轮回完再新建会话"); return; } createSession.mutate(); }}>
               <Plus size={18} />
             </button>
             <button
@@ -2458,7 +2511,7 @@ className={`message-bubble ${
           <span className="undo-label">{undoSnapshot.label}</span>
           <button type="button" className="undo-action"
             onClick={() => {
-              updateBoard(undoSnapshot.boardId, (b) => ({ ...b, elements: undoSnapshot.elements }));
+              updateBoard(undoSnapshot.boardId, (b) => ({ ...b, elements: undoSnapshot.elements })); for (const x of undoSnapshot.extra ?? []) updateBoard(x.boardId, (b) => ({ ...b, elements: x.elements }));
               setUndoSnapshot(null);
               showNotice("已撤销");
             }}>
@@ -2663,6 +2716,7 @@ className={`message-bubble ${
                   <div className="min-w-0 flex-1"><div className="font-semibold">下载 App / 安装到桌面</div>
                   <div className="text-[var(--dim)]">{installPrompt?"装成 App，打开更快，也能离线看白板":"iPhone/iPad：Safari 分享 → 添加到主屏幕；安卓：浏览器菜单 → 安装应用"}</div></div>
                   {installPrompt?<button type="button" className="ui-primary" onClick={async()=>{await installPrompt.prompt();setInstallPrompt(null);}}>安装</button>:<a className="ui-primary shrink-0 rounded-xl px-3 py-2.5 text-sm font-semibold whitespace-nowrap" href="https://board.slpd.club/" target="_blank" rel="noreferrer">打开网页版安装</a>}
+                  <a className="shrink-0 rounded-xl border border-[var(--border)] px-3 py-2.5 text-sm font-semibold whitespace-nowrap" href="https://board.slpd.club/boardtutor.apk" download>安卓 APK 直接下载</a>
                 </div>
               </div>
             )}
@@ -2673,6 +2727,7 @@ className={`message-bubble ${
                   <div key={s.id} className={`flex items-center gap-2 rounded-xl px-3 py-2.5 ${s.id === activeSessionId ? "bg-[var(--accent)]/10" : "hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"}`}>
                     <button type="button" aria-label={`打开会话 ${s.title}`} className="min-w-0 flex-1 text-left"
                       onClick={() => {
+                        if (thinking && s.id !== activeSessionId) { showNotice("老师正在写，等这一轮回完再切会话"); return; }
                         if (s.id !== activeSessionId) {
                           loadedSessionRef.current = null;
                           setActiveSessionId(s.id);
@@ -2700,7 +2755,7 @@ className={`message-bubble ${
                 ))}
                 {sessionsQuery.data?.sessions.length === 0 && <p className="py-6 text-center text-[var(--dim)]">还没有历史会话</p>}
                 <button type="button" className="mt-2 w-full rounded-xl bg-[var(--accent)] py-2.5 font-semibold text-[var(--on-accent)]"
-                  onClick={() => { createSession.mutate(); setPanel(null); }}>
+                  onClick={() => { if (thinking) { showNotice("老师正在写，等这一轮回完再新建会话"); return; } createSession.mutate(); setPanel(null); }}>
                   新建会话
                 </button>
               </div>

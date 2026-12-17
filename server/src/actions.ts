@@ -696,7 +696,19 @@ ops = out.boardOps
 .slice(0, 40);
 }
 
-const imageKeys = args.images.map((i) => i.blobKey).filter(Boolean);
+// 拍题后立刻发送时客户端上传可能还没完成（blobKey 为空），服务端补存，
+ // 否则历史记录永久缺原题图。
+ const imageKeys: string[] = [];
+ for (const img of args.images) {
+ if (img.blobKey) { imageKeys.push(img.blobKey); continue; }
+ try {
+ const bytes = Uint8Array.from(atob(img.dataBase64), (c) => c.charCodeAt(0));
+ const ext = img.mimeType.includes("png")? "png": img.mimeType.includes("webp")? "webp": "jpg";
+ const key = `uploads/${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${ext}`;
+ await ctx.blobs.put(key, bytes, { contentType: img.mimeType || "image/jpeg"});
+ imageKeys.push(key);
+ } catch { /* 存图失败不挡讲题 */ }
+ }
 const writes = [
 ...(args.persistUser
 ? [db.insert(schema.messages).values({

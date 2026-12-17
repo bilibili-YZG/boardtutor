@@ -65,12 +65,11 @@ export const INK = "#1e3a5f";
 export const RED = "#d64541";
 
 function bboxOfPoints(points: Pt[]): { x: number; y: number; w: number; h: number } {
-  const xs = points.map((p) => p.x);
-  const ys = points.map((p) => p.y);
-  const x = Math.min(...xs);
-  const y = Math.min(...ys);
-  return { x, y, w: Math.max(8, Math.max(...xs) - x), h: Math.max(8, Math.max(...ys) - y) };
+  let x=Infinity,y=Infinity,x2=-Infinity,y2=-Infinity;
+  for(const p of points){x=Math.min(x,p.x);y=Math.min(y,p.y);x2=Math.max(x2,p.x);y2=Math.max(y2,p.y);}
+  return { x, y, w: Math.max(8, x2-x), h: Math.max(8, y2-y) };
 }
+export function getElementBounds(e: BoardEl){const xs=[e.x,e.x+e.w,e.x2??e.x],ys=[e.y,e.y+e.h,e.y2??e.y];const x=Math.min(...xs),y=Math.min(...ys);return{x,y,w:Math.max(6,Math.max(...xs)-x),h:Math.max(6,Math.max(...ys)-y)};}
 
 /** Apply AI board ops. Returns new elements plus an optional camera focus rect. */
 export function applyOps(
@@ -199,13 +198,7 @@ export function applyOps(
     }
   }
 
-  if (!focus && added.length) {
-    const x = Math.min(...added.map((e) => e.x));
-    const y = Math.min(...added.map((e) => e.y));
-    const x2 = Math.max(...added.map((e) => e.x + e.w));
-    const y2 = Math.max(...added.map((e) => e.y + e.h));
-    focus = { x: x - 30, y: y - 30, w: x2 - x + 60, h: y2 - y + 60 };
-  }
+  if (!focus && added.length) { const f=added.find(e=>e.type==="markdown"||e.type==="document")??added[0]!; focus={x:f.x-24,y:f.y-24,w:f.w+48,h:Math.min(f.h+48,720)}; }
   return { elements: els, focus };
 }
 

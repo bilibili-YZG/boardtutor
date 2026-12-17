@@ -31,6 +31,9 @@ type Attachment =
 type Tool = "select" | "pan" | "pen" | "ellipse" | "rect" | "arrow" | "text" | "eraser" | "crop";
 type Layer = "all" | "ai" | "user";
 type Panel = null | "settings" | "mistakes" | "history" | "transfer" | "saveMistake";
+type PortraitLayout = "drawer" | "split" | "floating";
+const DEFAULT_CAMERA: Camera = { x: 24, y: 24, zoom: 1.15 };
+const MIN_ZOOM = 0.12, MAX_ZOOM = 3, READ_MIN_ZOOM = 0.85, READ_MAX_ZOOM = 1.35;
 
 const SUBJECTS = ["数学", "物理", "化学", "语文", "英语", "生物", "其他"];
 const PRESETS = [
@@ -49,7 +52,7 @@ const DEFAULT_SETTINGS: Settings = {
 function loadSettings(): Settings {
   try {
     const raw = localStorage.getItem("aizhu-settings");
-    if (raw) return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<Settings>) };
+    if (raw) { const p=JSON.parse(raw) as Partial<Settings>; delete p.apiKey; return { ...DEFAULT_SETTINGS, ...p }; }
   } catch { /* ignore */ }
   return DEFAULT_SETTINGS;
 }
@@ -57,17 +60,19 @@ function loadSettings(): Settings {
 function parseBoardJson(json: string): { elements: BoardEl[]; camera: Camera } {
   try {
     const data = JSON.parse(json) as { elements?: BoardEl[]; camera?: Camera };
-    return {
-      elements: Array.isArray(data.elements) ? data.elements.map((e) => ({ ...e, author: e.author === "user" ? "user" as const : "ai" as const })) : [],
-      camera: data.camera ?? { x: 60, y: 40, zoom: 1 },
-    };
+    const finite=(v:unknown,d:number)=>typeof v==="number"&&Number.isFinite(v)?v:d;
+    const seen=new Set<string>();
+    const elements=(Array.isArray(data.elements)?data.elements:[]).slice(0,1500).filter((e)=>e&&typeof e.id==="string"&&!seen.has(e.id)&&seen.add(e.id)).map((e)=>({...e,x:finite(e.x,0),y:finite(e.y,0),w:Math.min(4000,Math.max(6,finite(e.w,300))),h:Math.min(4000,Math.max(6,finite(e.h,200))),content:typeof e.content==="string"?e.content.slice(0,30000):undefined,points:Array.isArray(e.points)?e.points.slice(0,5000).filter((p)=>Number.isFinite(p?.x)&&Number.isFinite(p?.y)):undefined,author:e.author==="user"?"user" as const:"ai" as const}));
+    const cam=data.camera;
+    return { elements, camera:{x:finite(cam?.x,24),y:finite(cam?.y,24),zoom:Math.min(MAX_ZOOM,Math.max(MIN_ZOOM,finite(cam?.zoom,1.15)))} };
   } catch {
-    return { elements: [], camera: { x: 60, y: 40, zoom: 1 } };
+    return { elements: [], camera: { ...DEFAULT_CAMERA } };
   }
 }
 
 async function processImageFile(file: File): Promise<{ dataBase64: string; mimeType: string; previewUrl: string }> {
   const bitmap = await createImageBitmap(file);
+  try {
   const maxSide = 1600;
   const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
   const canvas = document.createElement("canvas");
@@ -83,6 +88,7 @@ async function processImageFile(file: File): Promise<{ dataBase64: string; mimeT
     mimeType: keepPng ? "image/png" : "image/jpeg",
     previewUrl,
   };
+  } finally { bitmap.close(); }
 }
 
 function stripForSpeech(text: string): string {
@@ -105,6 +111,12 @@ export function App() {
   const queryClient = useQueryClient();
   const [settings, setSettings] = useState<Settings>(loadSettings);
   const [tab, setTab] = useState<"board" | "chat">("board");
+  const [portraitLayout, setPortraitLayout] = useState<PortraitLayout>(()=>{try{const v=localStorage.getItem("aizhu-layout");return v==="split"||v==="floating"?v:"drawer";}catch{return "drawer";}});
+  const [chatRatio, setChatRatio] = useState(0.42);
+  const [chatOpen, setChatOpen] = useState(true);
+  const [layoutMenu, setLayoutMenu] = useState(false);
+  useEffect(()=>{try{localStorage.setItem("aizhu-layout",portraitLayout);}catch{}},[portraitLayout]);
+  const openChat=useCallback(()=>{setChatOpen(true);setTab("chat");},[]);
   const [panel, setPanel] = useState<Panel>(null);
   const [notice, setNotice] = useState("");
 
@@ -146,20 +158,21 @@ export function App() {
 
   const board = boards.find((b) => b.id === activeBoardId) ?? boards[0];
   const elements = board?.elements ?? [];
-  const camera = board?.camera ?? { x: 60, y: 40, zoom: 1 };
+  const camera = board?.camera ?? { ...DEFAULT_CAMERA };
   const visibleElements = useMemo(
     () => elements.filter((e) => layer === "all" || e.author === layer),
     [elements, layer],
   );
   const selected = elements.find((e) => e.id === selectedId) ?? null;
 
+  const noticeTimer=useRef(0);
   const showNotice = useCallback((msg: string) => {
-    setNotice(msg);
-    window.setTimeout(() => setNotice(""), 3600);
+    setNotice(msg); window.clearTimeout(noticeTimer.current);
+    noticeTimer.current=window.setTimeout(() => setNotice(""), 3600);
   }, []);
 
   useEffect(() => {
-    localStorage.setItem("aizhu-settings", JSON.stringify(settings));
+    const { apiKey: _omit, ...prefs } = settings; localStorage.setItem("aizhu-settings", JSON.stringify(prefs));
   }, [settings]);
 
   // ---- sessions / boards loading ----
@@ -247,11 +260,12 @@ export function App() {
   );
 
   const fitCamera = useCallback(
-    (rect: { x: number; y: number; w: number; h: number }, boardId?: number) => {
+    (rect: { x: number; y: number; w: number; h: number }, boardId?: number, reading=false) => {
       const wrap = boardWrapRef.current;
-      const vw = wrap?.clientWidth ?? 800;
-      const vh = wrap?.clientHeight ?? 600;
-      const zoom = Math.min(1.4, Math.max(0.12, Math.min(vw / Math.max(rect.w, 1), vh / Math.max(rect.h, 1))));
+      const vw = Math.max(80, wrap?.clientWidth ?? 800);
+      const vh = Math.max(80, wrap?.clientHeight ?? 600);
+      const fit=Math.min(vw / Math.max(rect.w, 1), vh / Math.max(rect.h, 1));
+      const zoom = reading ? Math.min(READ_MAX_ZOOM, Math.max(READ_MIN_ZOOM, fit)) : Math.min(1.4, Math.max(MIN_ZOOM, fit));
       const cam: Camera = {
         zoom,
         x: vw / 2 - (rect.x + rect.w / 2) * zoom,
@@ -323,7 +337,7 @@ export function App() {
     rec.onresult = (e) => {
       let text = "";
       for (let i = 0; i < e.results.length; i++) text += e.results[i]?.[0]?.transcript ?? "";
-      if (text) setInput(text);
+      if (text) setInput((prev)=>prev?prev+text:text);
     };
     rec.onend = () => setListening(false);
     rec.onerror = () => {
@@ -393,7 +407,7 @@ boardsRef.current = currentBoards;
 if (targetId!== undefined) setActiveBoardId(targetId);
 if (lastFocus) {
 const rect = lastFocus;
-window.setTimeout(() => fitCamera(rect, focusBoardId), 60);
+window.setTimeout(() => fitCamera(rect, focusBoardId, true), 60);
 }
 },
 [activeBoardId, activeSessionId, fitCamera, showNotice],
@@ -573,7 +587,7 @@ f.type.startsWith("image/"),
 if (files.length) {
 e.preventDefault();
 void addChatFiles(files);
-setTab("chat");
+openChat();
 showNotice("图片已粘贴到对话附件");
 }
 };
@@ -607,6 +621,7 @@ useEffect(() => {
 const wrap = boardWrapRef.current;
 if (!wrap) return;
 const onWheel = (e: WheelEvent) => {
+if ((e.target as HTMLElement).closest(".board-card-scroll") && !e.ctrlKey && !e.metaKey) return;
 e.preventDefault();
 const rect = wrap.getBoundingClientRect();
 const sx = e.clientX - rect.left;
@@ -844,7 +859,7 @@ void captureBoardImage(visibleElements, rect)
 setAttachments((prev) =>
 [...prev, { kind: "image" as const, name: "白板框选截图",...img}].slice(0, 4),
 );
-setTab("chat");
+openChat();
 if (!input.trim()) setInput("这里我没看懂，讲一下");
 showNotice("框选截图已附到对话，发送就能问 AI");
 })
@@ -870,7 +885,7 @@ return () => window.removeEventListener("keydown", onKey);
 const askAboutSelected = () => {
 if (!selected) return;
 setFocusEl(selected);
-setTab("chat");
+openChat();
 if (!input.trim()) setInput("这里我没看懂，讲一下");
 };
 
@@ -880,7 +895,7 @@ const img = await captureBoardImage(visibleElements);
 setAttachments((prev) =>
 [...prev, { kind: "image" as const, name: "白板截图",...img}].slice(0, 4),
 );
-setTab("chat");
+openChat();
 showNotice("白板截图已附到对话");
 } catch {
 showNotice("截图失败");
@@ -893,7 +908,7 @@ showNotice("截图失败");
     const boardName = name ?? `白板 ${boards.length + 1}`;
     try {
       const created = await api.createBoard({ sessionId: activeSessionId, name: boardName, boardJson });
-      const parsed = boardJson ? parseBoardJson(boardJson) : { elements: [], camera: { x: 60, y: 40, zoom: 1 } };
+      const parsed = boardJson ? parseBoardJson(boardJson) : { elements: [], camera: { ...DEFAULT_CAMERA } };
       const nb: BoardState = { id: created.id, name: created.name, ...parsed };
       savedBoardRef.current.set(nb.id, JSON.stringify({ elements: nb.elements, camera: nb.camera }));
       setBoards((prev) => [...prev, nb]);
@@ -950,7 +965,7 @@ showNotice("截图失败");
       for (const item of list) {
         await addBoard(
           (item.name ?? "导入的白板").slice(0, 60),
-          JSON.stringify({ elements: item.elements ?? [], camera: item.camera ?? { x: 60, y: 40, zoom: 1 } }),
+          JSON.stringify({ elements: item.elements ?? [], camera: item.camera ?? { ...DEFAULT_CAMERA } }),
         );
       }
       showNotice(`导入了 ${list.length} 块白板`);
@@ -1034,8 +1049,8 @@ showNotice("截图失败");
   // ---- element rendering ----
   const badge = (el: BoardEl) => (
     <span
-      className={`inline-flex shrink-0 items-center rounded-full px-1.5 py-px text-[10px] font-bold text-white ${
-        el.author === "user" ? "bg-[var(--red)]" : "bg-[var(--accent)]"
+      className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-px text-[11px] font-semibold ${
+        el.author === "user" ? "bg-red-100 text-[var(--red)] dark:bg-red-950" : "bg-[var(--accent-soft)] text-[var(--accent)]"
       }`}
     >
       {el.author === "user" ? "我" : "AI"}
@@ -1153,10 +1168,10 @@ showNotice("截图失败");
     return (
       <div
         key={el.id}
-        data-el-id={el.id}
-        className={`board-el-in absolute flex flex-col overflow-hidden rounded-xl border bg-[var(--card)] shadow-[0_2px_14px_rgba(30,40,60,0.10)] ${
-          isSelected ? "border-[var(--red)] ring-2 ring-[var(--red)]/40" : "border-[var(--border)]"
-        } ${el.author === "user" ? "border-l-4 border-l-[var(--red)]" : "border-l-4 border-l-[var(--accent)]"}`}
+        data-el-id={el.id} data-selected={isSelected}
+        className={`board-el-in absolute flex flex-col overflow-hidden board-card rounded-2xl border bg-[var(--card)] ${
+          isSelected ? "border-[var(--accent)]" : "border-[var(--border)]"
+        }`}
         style={{ left: el.x, top: el.y, width: el.w, height: el.h }}
       >
         <div
@@ -1235,9 +1250,9 @@ showNotice("截图失败");
 
   return (
     <div className="flex h-dvh flex-col bg-[var(--bg)] text-[var(--text)]">
-      <div className="app-shell">
+      <div className="app-shell" data-layout={portraitLayout} style={{ "--chat-size": `${Math.round(chatRatio*100)}%` } as React.CSSProperties}>
         {/* ---------- board pane ---------- */}
-        <section className={`board-pane ${tab === "chat" ? "pane-hidden" : ""}`} aria-label="白板">
+        <section className="board-pane" aria-label="白板">
           <div className="pt-safe shrink-0 border-b border-[var(--border)] bg-[var(--surface)]">
             {/* board tabs */}
             <div className="flex items-center gap-1.5 overflow-x-auto px-2.5 pt-2">
@@ -1314,7 +1329,7 @@ showNotice("截图失败");
               )}
             </div>
             {/* toolbar */}
-            <div className="flex flex-wrap items-center gap-1 px-2.5 py-1.5">
+            <div className="board-toolbar flex items-center gap-1 px-2.5 py-1.5">
               {toolBtn("select", "选择/拖动元素", MousePointer2)}
               {toolBtn("pan", "拖动画布", Hand)}
               {toolBtn("pen", "画笔批注", PenLine)}
@@ -1347,18 +1362,18 @@ showNotice("截图失败");
               </div>
               <span className="mx-1 h-6 w-px shrink-0 bg-[var(--border)]" />
               <button type="button" aria-label="缩小" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 dark:hover:bg-white/10"
-                onClick={() => setCamera({ ...camera, zoom: Math.max(0.12, camera.zoom / 1.25) })}>
+                onClick={() => { const w=boardWrapRef.current; const sx=(w?.clientWidth??800)/2, sy=(w?.clientHeight??600)/2, nz=Math.max(MIN_ZOOM,camera.zoom/1.25), r=nz/camera.zoom; setCamera({zoom:nz,x:sx-(sx-camera.x)*r,y:sy-(sy-camera.y)*r}); }}>
                 <ZoomOut size={17} />
               </button>
-              <span className="w-11 shrink-0 text-center text-xs text-[var(--dim)]">{Math.round(camera.zoom * 100)}%</span>
+              <button type="button" aria-label="恢复100%阅读比例" title="恢复100%" className="w-11 shrink-0 text-center text-xs text-[var(--dim)]" onClick={()=>{const w=boardWrapRef.current;const sx=(w?.clientWidth??800)/2,sy=(w?.clientHeight??600)/2,r=1/camera.zoom;setCamera({zoom:1,x:sx-(sx-camera.x)*r,y:sy-(sy-camera.y)*r});}}>{Math.round(camera.zoom * 100)}%</button>
               <button type="button" aria-label="放大" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 dark:hover:bg-white/10"
-                onClick={() => setCamera({ ...camera, zoom: Math.min(3, camera.zoom * 1.25) })}>
+                onClick={() => { const w=boardWrapRef.current; const sx=(w?.clientWidth??800)/2, sy=(w?.clientHeight??600)/2, nz=Math.min(MAX_ZOOM,camera.zoom*1.25), r=nz/camera.zoom; setCamera({zoom:nz,x:sx-(sx-camera.x)*r,y:sy-(sy-camera.y)*r}); }}>
                 <ZoomIn size={17} />
               </button>
               <button type="button" aria-label="回到全部内容" title="回到全部内容"
                 className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 dark:hover:bg-white/10"
                 onClick={() => {
-                  if (!elements.length) { setCamera({ x: 60, y: 40, zoom: 1 }); return; }
+                  if (!elements.length) { setCamera({ ...DEFAULT_CAMERA }); return; }
                   fitCamera({
                     x: Math.min(...elements.map((e) => e.x)) - 30,
                     y: Math.min(...elements.map((e) => e.y)) - 30,
@@ -1422,7 +1437,7 @@ showNotice("截图失败");
             style={{
               backgroundColor: "var(--board)",
               backgroundImage: "radial-gradient(circle, var(--dot) 1.3px, transparent 1.3px)",
-              backgroundSize: `${28 * camera.zoom}px ${28 * camera.zoom}px`,
+              backgroundSize: `${(()=>{let g=24*camera.zoom;while(g<18)g*=2;while(g>40)g/=2;return g;})()}px ${(()=>{let g=24*camera.zoom;while(g<18)g*=2;while(g>40)g/=2;return g;})()}px`,
               backgroundPosition: `${camera.x}px ${camera.y}px`,
               touchAction: "none",
               cursor: tool === "pan" ? "grab" : tool === "select" ? "default" : "crosshair",
@@ -1430,7 +1445,7 @@ showNotice("截图失败");
             onPointerDown={onBoardPointerDown}
             onPointerMove={onBoardPointerMove}
             onPointerUp={onBoardPointerUp}
-            onPointerCancel={onBoardPointerUp}
+            onPointerCancel={()=>{pointersRef.current.clear();dragRef.current=null;setDraft(null);setCropRect(null);}}
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {
               e.preventDefault();
@@ -1443,11 +1458,11 @@ showNotice("截图失败");
               className="absolute top-0 left-0 h-0 w-0"
               style={{ transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})`, transformOrigin: "0 0" }}
             >
-              <svg className="absolute top-0 left-0 overflow-visible" width={1} height={1} aria-hidden>
+              {visibleElements.filter((e) => e.type !== "shape" && e.type !== "path").map(renderCard)}
+              <svg className="pointer-events-none absolute top-0 left-0 z-[2] overflow-visible" width={1} height={1} aria-hidden>
                 {visibleElements.filter((e) => e.type === "shape" || e.type === "path").map(renderShape)}
                 {draft && renderShape(draft)}
               </svg>
-              {visibleElements.filter((e) => e.type !== "shape" && e.type !== "path").map(renderCard)}
               {cropRect && (
                 <div
                   className="pointer-events-none absolute rounded border-2 border-dashed border-[var(--red)] bg-[var(--red)]/10"
@@ -1469,7 +1484,7 @@ showNotice("截图失败");
                     <button
                       key={ex} type="button"
                       className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-sm shadow-sm hover:border-[var(--accent)]"
-                      onClick={() => { setTab("chat"); void sendMessage(ex, { keepInput: true }); }}
+                      onClick={() => { openChat(); void sendMessage(ex, { keepInput: true }); }}
                     >
                       {ex}
                     </button>
@@ -1479,7 +1494,7 @@ showNotice("截图失败");
             )}
 
             {selected && (
-              <div className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 shadow-lg">
+              <div onPointerDown={(e)=>e.stopPropagation()} className="absolute bottom-3 left-1/2 z-[3] flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 shadow-lg">
                 <span className="pl-1 text-xs text-[var(--dim)]">
                   {selected.author === "user" ? "我" : "AI"}的{selected.type === "shape" || selected.type === "path" ? "批注" : "内容"}
                 </span>
@@ -1499,9 +1514,10 @@ showNotice("截图失败");
 
         {/* ---------- chat pane ---------- */}
         <section
-          className={`chat-pane border-l border-[var(--border)] bg-[var(--surface)] ${tab === "board" ? "pane-hidden" : ""}`}
+          className={`chat-pane border-l border-[var(--border)] bg-[var(--surface)] ${chatOpen?"":"chat-closed"}`}
           aria-label="AI 对话区"
         >
+          <div className="chat-grip" role="button" aria-label="拖动调整对话高度" onPointerDown={(e)=>{const y0=e.clientY,r0=chatRatio;const mv=(ev:PointerEvent)=>setChatRatio(Math.min(.75,Math.max(.22,r0+(y0-ev.clientY)/window.innerHeight)));const up=()=>{window.removeEventListener("pointermove",mv);window.removeEventListener("pointerup",up);setChatRatio((r)=>[0.28,0.42,0.65].reduce((a,b)=>Math.abs(b-r)<Math.abs(a-r)?b:a));};window.addEventListener("pointermove",mv);window.addEventListener("pointerup",up);}} />
           <div className="pt-safe flex shrink-0 items-center gap-1 border-b border-[var(--border)] px-3 py-2">
             <button type="button" aria-label="历史会话" title="历史会话"
               className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
@@ -1707,17 +1723,16 @@ showNotice("截图失败");
       </div>
 
       {/* mobile portrait tabs */}
-      <nav className="mobile-tabs pb-safe shrink-0 border-t border-[var(--border)] bg-[var(--surface)]" aria-label="切换白板与对话">
-        {([["board", "白板"], ["chat", "对话"]] as const).map(([v, label]) => (
-          <button
-            key={v} type="button" aria-label={`切换到${label}`}
-            onClick={() => setTab(v)}
-            className={`relative flex-1 py-3 text-[15px] ${tab === v ? "font-bold text-[var(--accent)]" : "text-[var(--dim)]"}`}
-          >
-            {label}
-            {v === "chat" && thinking && <span className="ml-1 inline-block h-2 w-2 rounded-full bg-[var(--red)]" />}
-          </button>
-        ))}
+      <nav className="mobile-tabs pb-safe relative shrink-0 border-t border-[var(--border)] bg-[var(--surface)]" aria-label="白板与对话排版">
+        <button type="button" className="flex-1 py-3 text-[15px] font-semibold" onClick={()=>{setChatOpen(false);setTab("board");}}>白板</button>
+        <button type="button" className="flex-1 py-3 text-[15px] font-semibold text-[var(--accent)]" onClick={openChat}>对话{thinking&&<span className="ml-1 inline-block h-2 w-2 rounded-full bg-[var(--red)]" />}</button>
+        <button type="button" className="flex-1 py-3 text-[15px]" aria-expanded={layoutMenu} onClick={()=>setLayoutMenu(!layoutMenu)}>排版⌃</button>
+        {layoutMenu&&<div className="absolute right-2 bottom-full z-30 mb-2 w-56 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-2 shadow-xl">
+          {([["drawer","底部抽屉","白板在上，对话可拖高低"],["split","上下分屏","上白板下对话"],["floating","悬浮小窗","白板全屏，对话小窗"]] as [PortraitLayout,string,string][]).map(([v,label,desc])=>(
+            <button key={v} type="button" className={`block w-full rounded-xl px-3 py-2 text-left ${portraitLayout===v?"bg-[var(--accent-soft)] text-[var(--accent)]":""}`} onClick={()=>{setPortraitLayout(v);setLayoutMenu(false);openChat();}}>
+              <span className="block font-semibold">{label}</span><span className="block text-xs text-[var(--dim)]">{desc}</span>
+            </button>))}
+        </div>}
       </nav>
 
       {notice && (

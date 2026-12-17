@@ -172,6 +172,10 @@ return { reply: reply || "（已更新白板）", ops: ops.slice(0, 40)};
 function normalizeBaseUrl(raw: string): string {
 let url = raw.trim().replace(/\/+$/, "");
 url = url.replace(/\/chat\/completions$/, "");
+const u = new URL(url);
+if (u.protocol !== "https:") throw new Error("自定义 API 必须用 https 地址");
+const host = u.hostname.toLowerCase();
+if (host==="localhost"||host.endsWith(".local")||/^\d+\.\d+\.\d+\.\d+$/.test(host)||host.includes(":")) throw new Error("自定义 API 不能指向内网地址");
 return url;
 }
 
@@ -298,10 +302,10 @@ const rows = await db
 .select()
 .from(schema.messages)
 .where(eq(schema.messages.sessionId, args.id))
-.orderBy(asc(schema.messages.id))
-.limit(300);
+.orderBy(desc(schema.messages.id))
+.limit(100);
 const messages = await Promise.all(
-rows.map(async (r) => {
+rows.reverse().map(async (r) => {
 let keys: string[] = [];
 try {
 const parsed: unknown = JSON.parse(r.imagesJson);

@@ -158,13 +158,55 @@ export function App() {
   const [toolMenu, setToolMenu] = useState(false);
   const [chatOcclusion, setChatOcclusion] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [immersive, setImmersive] = useState(false);
+  const [deletingIds, setDeletingIds] = useState<Set<BoardEl["id"]>>(() => new Set());
+  const [deleteTimers] = useState(() => new Map<BoardEl["id"], number>());
+
+  useEffect(() => {
+    return () => {
+      deleteTimers.forEach((timer) => window.clearTimeout(timer));
+      deleteTimers.clear();
+    };
+  }, [deleteTimers]);
+
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const root = document.documentElement;
+    const previous = root.style.getPropertyValue("--wb-viewport-height");
+    const syncViewport = () => {
+      if (viewport.scale !== 1) return;
+      root.style.setProperty("--wb-viewport-height", `${Math.round(viewport.height)}px`);
+    };
+    syncViewport();
+    viewport.addEventListener("resize", syncViewport);
+    return () => {
+      viewport.removeEventListener("resize", syncViewport);
+      if (previous) root.style.setProperty("--wb-viewport-height", previous);
+      else root.style.removeProperty("--wb-viewport-height");
+    };
+  }, []);
   const [installPrompt, setInstallPrompt] = useState<any>(null);
   const [floatRect, setFloatRect] = useState(()=>{try{return JSON.parse(localStorage.getItem("aizhu-float")||"null")||{x:24,y:90,w:340,h:440};}catch{return{x:24,y:90,w:340,h:440};}});
   const [floatMin, setFloatMin] = useState(false);
   useEffect(()=>{try{localStorage.setItem("aizhu-layout",portraitLayout);}catch{}},[portraitLayout]);
   useEffect(()=>{try{localStorage.setItem("aizhu-chat-ratio",String(chatRatio));localStorage.setItem("aizhu-float",JSON.stringify(floatRect));}catch{}},[chatRatio,floatRect]);
   useEffect(()=>{const f=()=>setIsFullscreen(!!document.fullscreenElement);document.addEventListener("fullscreenchange",f);const b=(e:any)=>{e.preventDefault();setInstallPrompt(e);};window.addEventListener("beforeinstallprompt",b);return()=>{document.removeEventListener("fullscreenchange",f);window.removeEventListener("beforeinstallprompt",b);};},[]);
-  const toggleFullscreen=useCallback(async()=>{try{if(document.fullscreenElement){await document.exitFullscreen();}else{await document.documentElement.requestFullscreen();}}catch{setNotice("当前环境不支持全屏，打开网页版 board.slpd.club 可全屏使用");window.setTimeout(()=>setNotice(""),3600);}},[]);
+  useEffect(()=>{if(!immersive)return;const k=(e:KeyboardEvent)=>{if(e.key==="Escape")setImmersive(false);};window.addEventListener("keydown",k);return()=>window.removeEventListener("keydown",k);},[immersive]);
+  // 空间 iframe 里调原生全屏会在安卓 WebView 挂住像卡死：嵌入时走沉浸
+  // 全屏（收底栏、白板占满）；网页版真全屏，超时/失败自动回退沉浸。
+  const toggleFullscreen=useCallback(async()=>{
+    if(immersive){setImmersive(false);return;}
+    if(document.fullscreenElement){try{await document.exitFullscreen();}catch{/* ignore */}return;}
+    let embedded=false;try{embedded=window.self!==window.top;}catch{embedded=true;}
+    if(embedded){setImmersive(true);setNotice("沉浸全屏中，右上角可退出；真全屏去网页版 board.slpd.club");window.setTimeout(()=>setNotice(""),3600);return;}
+    try{
+      await Promise.race([
+        document.documentElement.requestFullscreen(),
+        new Promise((_,rej)=>window.setTimeout(()=>rej(new Error("fullscreen timeout")),1200)),
+      ]);
+    }catch{setImmersive(true);}
+  },[immersive]);
   const chatCollapsed = chatRatio <= 0.02;
   const openChat=useCallback(()=>{setChatOpen(true);setFloatMin(false);setTab("chat");setChatRatio((r)=>(r<0.2?0.42:r));},[]);
   const effectiveLayout = portraitLayout;
@@ -433,11 +475,27 @@ export function App() {
   }, [board]);
 
   const deleteElement = useCallback((el: BoardEl) => {
+    const id = el.id;
+    if (deleteTimers.has(id)) return;
     snapshotForUndo(`已删除${el.title ? `《${el.title}》` : "选中的内容"}`);
-    setElements((els) => els.filter((x) => x.id !== el.id));
-    setSelectedId((cur) => (cur === el.id ? null : cur));
-    setEditDraft((cur) => (cur?.id === el.id ? null : cur));
-  }, [setElements, snapshotForUndo]);
+    setDeletingIds((prev) => {
+      const next = new Set(prev);
+      next.add(id);
+      return next;
+    });
+    setSelectedId((cur) => (cur === id ? null : cur));
+    setEditDraft((cur) => (cur?.id === id ? null : cur));
+    const timer = window.setTimeout(() => {
+      deleteTimers.delete(id);
+      setElements((els) => els.filter((x) => x.id !== id));
+      setDeletingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
+    }, 180);
+    deleteTimers.set(id, timer);
+  }, [deleteTimers, setElements, snapshotForUndo]);
 
   const duplicateElement = useCallback((el: BoardEl) => {
     const copy: BoardEl = {
@@ -1498,7 +1556,7 @@ showNotice("截图失败");
         <div
           key={el.id}
           data-el-id={el.id}
-          className="board-el-in absolute"
+          className={`board-el-in absolute${deletingIds.has(el.id) ? " is-deleting" : ""}`}
           style={{ left: sx, top: sy, width: sw, minHeight: sh }}
           onDoubleClick={() => setEditingText({ id: el.id, value: el.content ?? "" })}
         >
@@ -1540,7 +1598,7 @@ showNotice("截图失败");
       <div
         key={el.id}
         data-el-id={el.id} data-selected={isSelected}
-        className={`board-el-in absolute flex flex-col overflow-hidden board-card rounded-2xl border bg-[var(--card)] ${
+        className={`board-el-in${deletingIds.has(el.id) ? " is-deleting" : ""} absolute flex flex-col overflow-hidden board-card rounded-2xl border bg-[var(--card)] ${
           isSelected ? "border-[var(--accent)]" : "border-[var(--border)]"
         }`}
         style={{ left: sx, top: sy, width: sw, height: sh }}
@@ -1651,7 +1709,7 @@ showNotice("截图失败");
   ];
 
   return (
-    <div className="app-root">
+    <div className={`app-root${immersive ? " is-immersive" : ""}`}>
       <div className="app-shell" data-layout={portraitLayout} data-chat-collapsed={chatCollapsed || undefined} data-grip-dragging={gripDragging || undefined} style={{ "--chat-size": `${Math.round(chatRatio*100)}%`, "--float-x": `${floatRect.x}px`, "--float-y": `${floatRect.y}px`, "--float-w": `${floatRect.w}px`, "--float-h": `${floatRect.h}px`, "--chat-occlusion": `${chatOcclusion}px` } as React.CSSProperties}>
         {/* ---------- board pane ---------- */}
         <section className="board-pane" aria-label="白板">
@@ -2098,7 +2156,7 @@ aria-pressed={settings.autoSpeak}
               </div>
             )}
             {messages.map((m) => (
-              <div key={m.id} className={`flex min-w-0 ${m.role === "user" ? "justify-end" : "justify-start"}`}>
+              <div key={m.id} className={`message-in flex min-w-0 ${m.role === "user" ? "justify-end" : "justify-start"}`}>
                 <div
                   data-role={m.role === "user" ? "user" : "assistant"}
 className={`message-bubble ${
@@ -2276,6 +2334,7 @@ className={`message-bubble ${
         </section>
       </div>
 
+      {immersive&&<button type="button" aria-label="退出全屏" title="退出全屏（Esc）" className="immersive-exit" onClick={()=>setImmersive(false)}><Minimize size={17}/>退出全屏</button>}
       {portraitLayout==="floating"&&floatMin&&<button type="button" aria-label="打开对话小窗" className="float-bubble" style={{left:floatRect.x,top:floatRect.y,display:"grid",position:"fixed"}} onClick={()=>setFloatMin(false)}><MessageSquareText size={24}/>{thinking&&<span className="activity-dot"/>}</button>}
       {/* mobile portrait tabs */}
       <nav className="mobile-tabs" aria-label="白板与对话排版"><div className="dock-inner">
@@ -2283,7 +2342,7 @@ className={`message-bubble ${
         <button type="button" className="dock-button dock-chat" data-active={chatOpen&&!chatCollapsed} onClick={openChat}>对话{thinking&&<span className="activity-dot"/>}</button>
         <span className="dock-divider" aria-hidden="true" />
         <button type="button" className="dock-button dock-layout" aria-expanded={layoutMenu} aria-label={`排版，当前${LAYOUTS.find(l=>l[0]===portraitLayout)?.[1] ?? ""}`} title={`排版 · ${LAYOUTS.find(l=>l[0]===portraitLayout)?.[1] ?? ""}`} onClick={()=>setLayoutMenu(!layoutMenu)}><LayoutGrid size={15}/>排版<ChevronUp size={13} className="dock-chevron"/></button>
-        <button type="button" className="dock-button dock-utility" aria-label={isFullscreen?"退出全屏":"全屏"} title={isFullscreen?"退出全屏":"全屏"} onClick={()=>void toggleFullscreen()}>{isFullscreen?<Minimize size={18}/>:<Maximize size={18}/>}</button>
+        <button type="button" className="dock-button dock-utility" aria-label={(isFullscreen||immersive)?"退出全屏":"全屏"} title={(isFullscreen||immersive)?"退出全屏":"全屏"} onClick={()=>void toggleFullscreen()}>{(isFullscreen||immersive)?<Minimize size={18}/>:<Maximize size={18}/>}</button>
         {layoutMenu&&<>
           <button type="button" aria-label="关闭排版菜单" className="menu-backdrop" onClick={()=>setLayoutMenu(false)} />
           <div className="layout-popover" role="menu" aria-label="选择排版">

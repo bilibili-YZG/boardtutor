@@ -1,0 +1,8 @@
+{
+  "description": "AI助学应用，左侧可拖动缩放白板，右侧AI对话，可上传图片和自定义API。",
+  "entry": "client/dist/index.html",
+  "name": "AI助学白板",
+  "platformVersion": 33,
+  "runtime": "typescript",
+  "slug": "aizhu-xue-bai-ban"
+}

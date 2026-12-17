@@ -1,0 +1,1965 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  ArrowUpRight, BookmarkPlus, BookOpenCheck, Camera as CameraIcon, Check, Circle, CircleStop,
+  ClipboardCheck, Crop, Download, Eraser, FileUp, GraduationCap, Hand, History,
+  ImagePlus, Layers, Maximize, Mic, MicOff, MousePointer2, Paperclip, PenLine,
+  Pencil, Play, Plus, Send, Settings, Sparkles, Square, Trash2, Type, Upload,
+  Volume2, VolumeX, X, ZoomIn, ZoomOut,
+} from "lucide-react";
+import { api } from "./api";
+import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
+import type { Actions } from "../../server/src/actions";
+
+const FIELDS = actionFields<typeof Actions>();
+import {
+  applyOps, boardSummary, focusContext, newId, shiftEl, INK, RED,
+  type BoardEl, type BoardOp, type Camera, type Pt,
+} from "./board";
+import { Markdown } from "./markdown";
+import { captureBoardImage, downloadBlob, exportBoardPng } from "./exportPng";
+
+interface BoardState { id: number; name: string; elements: BoardEl[]; camera: Camera }
+interface ChatMsg { id: string; role: "user" | "assistant"; content: string; imageUrls: string[] }
+interface Settings {
+  mode: "builtin" | "custom"; baseUrl: string; apiKey: string; model: string;
+  temperature: number; autoSpeak: boolean; voiceRate: number;
+}
+type Attachment =
+  | { kind: "image"; name: string; dataBase64: string; mimeType: string; previewUrl: string; blobKey?: string }
+  | { kind: "doc"; name: string; text: string };
+type Tool = "select" | "pan" | "pen" | "ellipse" | "rect" | "arrow" | "text" | "eraser" | "crop";
+type Layer = "all" | "ai" | "user";
+type Panel = null | "settings" | "mistakes" | "history" | "transfer" | "saveMistake";
+
+const SUBJECTS = ["数学", "物理", "化学", "语文", "英语", "生物", "其他"];
+const PRESETS = [
+  { name: "OpenAI", baseUrl: "https://api.openai.com/v1", model: "gpt-4o-mini" },
+  { name: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
+  { name: "通义千问", baseUrl: "https://dashscope.aliyuncs.com/compatible-mode/v1", model: "qwen-plus" },
+  { name: "Kimi", baseUrl: "https://api.moonshot.cn/v1", model: "moonshot-v1-8k" },
+  { name: "智谱 GLM", baseUrl: "https://open.bigmodel.cn/api/paas/v4", model: "glm-4-flash" },
+];
+const COLORS = [RED, INK, "#2e7d32", "#7b1fa2", "#e65100", "#37474f"];
+const DEFAULT_SETTINGS: Settings = {
+  mode: "builtin", baseUrl: "", apiKey: "", model: "", temperature: 0.7,
+  autoSpeak: false, voiceRate: 1,
+};
+
+function loadSettings(): Settings {
+  try {
+    const raw = localStorage.getItem("aizhu-settings");
+    if (raw) return { ...DEFAULT_SETTINGS, ...(JSON.parse(raw) as Partial<Settings>) };
+  } catch { /* ignore */ }
+  return DEFAULT_SETTINGS;
+}
+
+function parseBoardJson(json: string): { elements: BoardEl[]; camera: Camera } {
+  try {
+    const data = JSON.parse(json) as { elements?: BoardEl[]; camera?: Camera };
+    return {
+      elements: Array.isArray(data.elements) ? data.elements.map((e) => ({ ...e, author: e.author === "user" ? "user" as const : "ai" as const })) : [],
+      camera: data.camera ?? { x: 60, y: 40, zoom: 1 },
+    };
+  } catch {
+    return { elements: [], camera: { x: 60, y: 40, zoom: 1 } };
+  }
+}
+
+async function processImageFile(file: File): Promise<{ dataBase64: string; mimeType: string; previewUrl: string }> {
+  const bitmap = await createImageBitmap(file);
+  const maxSide = 1600;
+  const scale = Math.min(1, maxSide / Math.max(bitmap.width, bitmap.height));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.round(bitmap.width * scale);
+  canvas.height = Math.round(bitmap.height * scale);
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("图片处理失败");
+  ctx.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+  const keepPng = file.type === "image/png" && file.size < 1_500_000 && scale === 1;
+  const previewUrl = keepPng ? canvas.toDataURL("image/png") : canvas.toDataURL("image/jpeg", 0.86);
+  return {
+    dataBase64: previewUrl.split(",")[1] ?? "",
+    mimeType: keepPng ? "image/png" : "image/jpeg",
+    previewUrl,
+  };
+}
+
+function stripForSpeech(text: string): string {
+  return text
+    .replace(/```[\s\S]*?```/g, "代码略")
+    .replace(/\$\$?([^$]+)\$\$?/g, "$1")
+    .replace(/[#>*`_~|]/g, "")
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+    .slice(0, 1200);
+}
+
+interface RecognitionLike {
+  lang: string; interimResults: boolean; continuous: boolean;
+  onresult: ((e: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onend: (() => void) | null; onerror: (() => void) | null;
+  start: () => void; stop: () => void;
+}
+
+export function App() {
+  const queryClient = useQueryClient();
+  const [settings, setSettings] = useState<Settings>(loadSettings);
+  const [tab, setTab] = useState<"board" | "chat">("board");
+  const [panel, setPanel] = useState<Panel>(null);
+  const [notice, setNotice] = useState("");
+
+  const [activeSessionId, setActiveSessionId] = useState<number | null>(null);
+  const [sessionTitle, setSessionTitle] = useState("新的学习会话");
+  const [boards, setBoards] = useState<BoardState[]>([]);
+  const [activeBoardId, setActiveBoardId] = useState<number | null>(null);
+  const [messages, setMessages] = useState<ChatMsg[]>([]);
+  const loadedSessionRef = useRef<number | null>(null);
+  const savedBoardRef = useRef<Map<number, string>>(new Map());
+  const boardsRef = useRef<BoardState[]>([]);
+  boardsRef.current = boards;
+
+  const [tool, setTool] = useState<Tool>("select");
+  const [penColor, setPenColor] = useState(RED);
+  const [layer, setLayer] = useState<Layer>("all");
+  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [draft, setDraft] = useState<BoardEl | null>(null);
+  const [cropRect, setCropRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [editingText, setEditingText] = useState<{ id: string; value: string } | null>(null);
+  const [htmlInteractiveId, setHtmlInteractiveId] = useState<string | null>(null);
+  const [confirmClear, setConfirmClear] = useState(false);
+  const [renamingBoard, setRenamingBoard] = useState<string | null>(null);
+
+  const [input, setInput] = useState("");
+  const [attachments, setAttachments] = useState<Attachment[]>([]);
+  const [focusEl, setFocusEl] = useState<BoardEl | null>(null);
+  const [thinking, setThinking] = useState(false);
+  const [quizAnswering, setQuizAnswering] = useState(false);
+  const [speaking, setSpeaking] = useState(false);
+  const [listening, setListening] = useState(false);
+
+  const boardWrapRef = useRef<HTMLDivElement>(null);
+  const chatScrollRef = useRef<HTMLDivElement>(null);
+  const attachInputRef = useRef<HTMLInputElement>(null);
+  const boardFileRef = useRef<HTMLInputElement>(null);
+  const importInputRef = useRef<HTMLInputElement>(null);
+  const recognitionRef = useRef<RecognitionLike | null>(null);
+
+  const board = boards.find((b) => b.id === activeBoardId) ?? boards[0];
+  const elements = board?.elements ?? [];
+  const camera = board?.camera ?? { x: 60, y: 40, zoom: 1 };
+  const visibleElements = useMemo(
+    () => elements.filter((e) => layer === "all" || e.author === layer),
+    [elements, layer],
+  );
+  const selected = elements.find((e) => e.id === selectedId) ?? null;
+
+  const showNotice = useCallback((msg: string) => {
+    setNotice(msg);
+    window.setTimeout(() => setNotice(""), 3600);
+  }, []);
+
+  useEffect(() => {
+    localStorage.setItem("aizhu-settings", JSON.stringify(settings));
+  }, [settings]);
+
+  // ---- sessions / boards loading ----
+  const sessionsQuery = useQuery({ queryKey: ["sessions"], queryFn: () => api.listSessions({}) });
+  const createSession = useMutation({
+    mutationFn: () => api.createSession({}),
+    onSuccess: (s) => {
+      loadedSessionRef.current = null;
+      setActiveSessionId(s.id);
+      void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+    },
+    onError: () => showNotice("新建会话失败，检查一下网络"),
+  });
+
+  useEffect(() => {
+    const list = sessionsQuery.data?.sessions;
+    if (!list || activeSessionId !== null) return;
+    if (list.length) setActiveSessionId(list[0]?.id ?? null);
+    else if (!createSession.isPending) createSession.mutate();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionsQuery.data, activeSessionId]);
+
+  const sessionQuery = useQuery({
+    queryKey: ["session", activeSessionId],
+    queryFn: () => api.getSession({ id: activeSessionId ?? 0 }),
+    enabled: activeSessionId !== null,
+  });
+
+  useEffect(() => {
+    const data = sessionQuery.data;
+    if (!data || loadedSessionRef.current === data.id) return;
+    loadedSessionRef.current = data.id;
+    setSessionTitle(data.title);
+    const loaded = data.boards.map((b) => ({ id: b.id, name: b.name, ...parseBoardJson(b.boardJson) }));
+    savedBoardRef.current = new Map(
+      loaded.map((b) => [b.id, JSON.stringify({ elements: b.elements, camera: b.camera })]),
+    );
+    setBoards(loaded);
+    setActiveBoardId(loaded[0]?.id ?? null);
+    setMessages(
+      data.messages.map((m) => ({
+        id: `m${m.id}`, role: m.role, content: m.content, imageUrls: m.imageUrls,
+      })),
+    );
+    setSelectedId(null);
+    setFocusEl(null);
+    setAttachments([]);
+  }, [sessionQuery.data]);
+
+  // ---- board persistence (debounced, per changed board) ----
+  useEffect(() => {
+    if (loadedSessionRef.current === null) return;
+    const timer = window.setTimeout(() => {
+      for (const b of boardsRef.current) {
+        const json = JSON.stringify({ elements: b.elements, camera: b.camera });
+        if (savedBoardRef.current.get(b.id) !== json) {
+          savedBoardRef.current.set(b.id, json);
+          void api.saveBoard({ id: b.id, boardJson: json }).catch(() => {
+            savedBoardRef.current.delete(b.id);
+          });
+        }
+      }
+    }, 800);
+    return () => window.clearTimeout(timer);
+  }, [boards]);
+
+  const updateBoard = useCallback((boardId: number, fn: (b: BoardState) => BoardState) => {
+    setBoards((prev) => prev.map((b) => (b.id === boardId ? fn(b) : b)));
+  }, []);
+
+  const setElements = useCallback(
+    (fn: (els: BoardEl[]) => BoardEl[]) => {
+      if (!board) return;
+      updateBoard(board.id, (b) => ({ ...b, elements: fn(b.elements) }));
+    },
+    [board, updateBoard],
+  );
+
+  const setCamera = useCallback(
+    (cam: Camera) => {
+      if (!board) return;
+      updateBoard(board.id, (b) => ({ ...b, camera: cam }));
+    },
+    [board, updateBoard],
+  );
+
+  const fitCamera = useCallback(
+    (rect: { x: number; y: number; w: number; h: number }, boardId?: number) => {
+      const wrap = boardWrapRef.current;
+      const vw = wrap?.clientWidth ?? 800;
+      const vh = wrap?.clientHeight ?? 600;
+      const zoom = Math.min(1.4, Math.max(0.12, Math.min(vw / Math.max(rect.w, 1), vh / Math.max(rect.h, 1))));
+      const cam: Camera = {
+        zoom,
+        x: vw / 2 - (rect.x + rect.w / 2) * zoom,
+        y: vh / 2 - (rect.y + rect.h / 2) * zoom,
+      };
+      const targetId = boardId ?? board?.id;
+      if (targetId !== undefined) updateBoard(targetId, (b) => ({ ...b, camera: cam }));
+    },
+    [board, updateBoard],
+  );
+
+  const viewRect = useCallback(() => {
+    const wrap = boardWrapRef.current;
+    const vw = wrap?.clientWidth ?? 800;
+    const vh = wrap?.clientHeight ?? 600;
+    return {
+      x: -camera.x / camera.zoom,
+      y: -camera.y / camera.zoom,
+      w: vw / camera.zoom,
+      h: vh / camera.zoom,
+    };
+  }, [camera]);
+
+  // ---- voice ----
+  const speak = useCallback(
+    (text: string) => {
+      if (!("speechSynthesis" in window)) {
+        showNotice("这个浏览器不支持语音朗读");
+        return;
+      }
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(stripForSpeech(text));
+      utter.lang = "zh-CN";
+      utter.rate = settings.voiceRate;
+      const zh = window.speechSynthesis.getVoices().find((v) => v.lang.startsWith("zh"));
+      if (zh) utter.voice = zh;
+      utter.onend = () => setSpeaking(false);
+      utter.onerror = () => setSpeaking(false);
+      setSpeaking(true);
+      window.speechSynthesis.speak(utter);
+    },
+    [settings.voiceRate, showNotice],
+  );
+
+  const stopSpeak = useCallback(() => {
+    window.speechSynthesis?.cancel();
+    setSpeaking(false);
+  }, []);
+
+  const toggleListening = useCallback(() => {
+    if (listening) {
+      recognitionRef.current?.stop();
+      setListening(false);
+      return;
+    }
+    const w = window as unknown as {
+      SpeechRecognition?: new () => RecognitionLike;
+      webkitSpeechRecognition?: new () => RecognitionLike;
+    };
+    const Ctor = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+    if (!Ctor) {
+      showNotice("这个浏览器不支持语音识别，换 Chrome 试试");
+      return;
+    }
+    const rec = new Ctor();
+    rec.lang = "zh-CN";
+    rec.interimResults = true;
+    rec.continuous = false;
+    rec.onresult = (e) => {
+      let text = "";
+      for (let i = 0; i < e.results.length; i++) text += e.results[i]?.[0]?.transcript ?? "";
+      if (text) setInput(text);
+    };
+    rec.onend = () => setListening(false);
+    rec.onerror = () => {
+      setListening(false);
+      showNotice("语音识别没成功，再试一次");
+    };
+    recognitionRef.current = rec;
+    setListening(true);
+    rec.start();
+  }, [listening, showNotice]);
+
+// ---- AI ops application (with multi-board switching) ----
+const applyAiOps = useCallback(
+async (ops: BoardOp[]) => {
+if (!activeSessionId) return;
+let currentBoards = boardsRef.current;
+let targetId = activeBoardId?? currentBoards[0]?.id;
+if (targetId === undefined) return;
+let segment: BoardOp[] = [];
+let lastFocus: { x: number; y: number; w: number; h: number} | null = null;
+let focusBoardId = targetId;
+
+const flush = () => {
+if (!segment.length || targetId === undefined) return;
+const tid = targetId;
+currentBoards = currentBoards.map((b) => {
+if (b.id!== tid) return b;
+const result = applyOps(b.elements, segment);
+if (result.focus) {
+lastFocus = result.focus;
+focusBoardId = tid;
+}
+return {...b, elements: result.elements};
+});
+segment = [];
+};
+
+for (const op of ops) {
+const switchName = op.op === "switch_board" ? (op.board ?? "").trim() : "";
+if (switchName) {
+flush();
+const name = switchName.slice(0, 60);
+const existing = currentBoards.find((b) => b.name === name);
+if (existing) {
+targetId = existing.id;
+} else {
+try {
+const created = await api.createBoard({ sessionId: activeSessionId, name});
+const nb: BoardState = {
+id: created.id, name: created.name, elements: [],
+camera: { x: 60, y: 40, zoom: 1},
+};
+currentBoards = [...currentBoards, nb];
+savedBoardRef.current.set(nb.id, JSON.stringify({ elements: [], camera: nb.camera}));
+targetId = nb.id;
+} catch {
+showNotice(`新建白板「${name}」失败，内容先放当前白板`);
+}
+}
+} else {
+segment.push(op);
+}
+}
+flush();
+setBoards(currentBoards);
+boardsRef.current = currentBoards;
+if (targetId!== undefined) setActiveBoardId(targetId);
+if (lastFocus) {
+const rect = lastFocus;
+window.setTimeout(() => fitCamera(rect, focusBoardId), 60);
+}
+},
+[activeBoardId, activeSessionId, fitCamera, showNotice],
+);
+
+// ---- sending ----
+const sendMessage = useCallback(
+async (
+text: string,
+opts?: { extraAttachments?: Attachment[]; focus?: BoardEl | null; keepInput?: boolean},
+) => {
+const message = text.trim();
+const atts = opts?.extraAttachments?? attachments;
+if ((!message &&!atts.length) || thinking ||!activeSessionId ||!board) return;
+if (settings.mode === "custom" && (!settings.baseUrl.trim() ||!settings.model.trim())) {
+showNotice("自定义 API 还没填全，先去设置里填 Base URL 和模型");
+setPanel("settings");
+return;
+}
+const focus = opts?.focus!== undefined? opts.focus: focusEl;
+const docText = atts
+.filter((a): a is Extract<Attachment, { kind: "doc"}> => a.kind === "doc")
+.map((a) => `\n\n\n${a.text.slice(0, 8000)}`)
+.join("");
+const fullMessage = (message || "看一下我发的图片/文档，讲讲这道题") + docText;
+const imageAtts = atts.filter(
+(a): a is Extract<Attachment, { kind: "image"}> => a.kind === "image",
+);
+const userMsg: ChatMsg = {
+id: newId("msg"), role: "user", content: message || "（发了一张图片/文档）",
+imageUrls: imageAtts.map((a) => a.previewUrl),
+};
+setMessages((prev) => [...prev, userMsg]);
+if (!opts?.keepInput) setInput("");
+setAttachments([]);
+setFocusEl(null);
+setThinking(true);
+if (sessionTitle === "新的学习会话" && message) {
+const title = message.slice(0, 24);
+setSessionTitle(title);
+void api.renameSession({ id: activeSessionId, title}).catch(() => undefined);
+void queryClient.invalidateQueries({ queryKey: ["sessions"]});
+}
+const summary =
+`当前白板：「${board.name}」（共 ${boards.length} 块白板：${boards.map((b) => `「${b.name}」`).join("、")}）\n` +
+boardSummary(board.elements, viewRect());
+try {
+const result = await api.chat({
+sessionId: activeSessionId,
+message: fullMessage,
+images: imageAtts.map((a) => ({
+dataBase64: a.dataBase64, mimeType: a.mimeType, blobKey: a.blobKey,
+})),
+boardSummary: summary,
+focusContext: focus? focusContext(focus, board.elements): undefined,
+config:
+settings.mode === "custom"
+? {
+baseUrl: settings.baseUrl, apiKey: settings.apiKey,
+model: settings.model, temperature: settings.temperature,
+}
+: null,
+});
+setMessages((prev) => [
+...prev,
+{ id: newId("msg"), role: "assistant", content: result.reply, imageUrls: []},
+]);
+await applyAiOps(result.boardOps as BoardOp[]);
+if (settings.autoSpeak) speak(result.reply);
+void queryClient.invalidateQueries({ queryKey: ["sessions"]});
+} catch (e) {
+const errText = e instanceof Error? e.message: "发送失败，再试一次";
+setMessages((prev) => [
+...prev,
+{ id: newId("msg"), role: "assistant", content: `⚠️ ${errText}`, imageUrls: []},
+]);
+if (!opts?.keepInput) setInput(message);
+} finally {
+setThinking(false);
+}
+},
+[
+activeSessionId, attachments, board, boards, focusEl, queryClient, sessionTitle,
+settings, showNotice, speak, thinking, viewRect, applyAiOps,
+],
+);
+
+useEffect(() => {
+const el = chatScrollRef.current;
+if (el) el.scrollTop = el.scrollHeight;
+}, [messages, thinking, tab]);
+
+// ---- attachments / uploads ----
+const addChatFiles = useCallback(
+async (files: FileList | File[]) => {
+for (const file of Array.from(files).slice(0, 4)) {
+try {
+if (file.type.startsWith("image/")) {
+const processed = await processImageFile(file);
+const att: Attachment = { kind: "image", name: file.name,...processed};
+setAttachments((prev) => [...prev, att].slice(0, 4));
+void api
+.uploadImage({ dataBase64: processed.dataBase64, mimeType: processed.mimeType})
+.then((up) => {
+setAttachments((prev) =>
+prev.map((a) =>
+a.kind === "image" && a.previewUrl === processed.previewUrl
+? {...a, blobKey: up.key}
+: a,
+),
+);
+})
+.catch(() => undefined);
+} else {
+const text = await file.text();
+setAttachments((prev) =>
+[...prev, { kind: "doc" as const, name: file.name, text: text.slice(0, 30000)}].slice(0, 4),
+);
+}
+} catch {
+showNotice(`文件「${file.name}」读取失败`);
+}
+}
+},
+[showNotice],
+);
+
+const placeFilesOnBoard = useCallback(
+async (files: FileList | File[], at?: Pt) => {
+if (!board) return;
+const view = viewRect();
+let offset = 0;
+for (const file of Array.from(files).slice(0, 4)) {
+const x = (at?.x?? view.x + view.w / 2 - 220) + offset;
+const y = (at?.y?? view.y + 60) + offset;
+offset += 36;
+try {
+if (file.type.startsWith("image/")) {
+const processed = await processImageFile(file);
+const el: BoardEl = {
+id: newId("img"), type: "image", x, y, w: 440, h: 340,
+title: file.name, url: processed.previewUrl, author: "user",
+};
+setElements((els) => [...els, el]);
+void api
+.uploadImage({ dataBase64: processed.dataBase64, mimeType: processed.mimeType})
+.then((up) =>
+setElements((els) =>
+els.map((e) => (e.id === el.id? {...e, url: up.url, blobKey: up.key}: e)),
+),
+)
+.catch(() => undefined);
+} else {
+const text = await file.text();
+setElements((els) => [
+...els,
+{
+id: newId("doc"), type: "document", x, y, w: 500, h: 460,
+title: file.name, content: text.slice(0, 30000), author: "user",
+},
+]);
+}
+} catch {
+showNotice(`文件「${file.name}」读取失败`);
+}
+}
+showNotice("已贴到白板上（标了「我」），问 AI 时它能看到");
+},
+[board, setElements, showNotice, viewRect],
+);
+
+useEffect(() => {
+const onPaste = (e: ClipboardEvent) => {
+const files = Array.from(e.clipboardData?.files?? []).filter((f) =>
+f.type.startsWith("image/"),
+);
+if (files.length) {
+e.preventDefault();
+void addChatFiles(files);
+setTab("chat");
+showNotice("图片已粘贴到对话附件");
+}
+};
+window.addEventListener("paste", onPaste);
+return () => window.removeEventListener("paste", onPaste);
+}, [addChatFiles, showNotice]);
+
+// ---- board pointer interactions ----
+const pointersRef = useRef(new Map<number, Pt>());
+const dragRef = useRef<{
+kind: "pan" | "move" | "pen" | "shape" | "crop" | "resize" | "pinch";
+startScreen: Pt; startBoard: Pt; camStart: Camera;
+elId?: string; orig?: BoardEl; points?: Pt[];
+pinchDist?: number; pinchCenter?: Pt;
+} | null>(null);
+
+const toBoard = useCallback(
+(screen: Pt): Pt => ({
+x: (screen.x - camera.x) / camera.zoom,
+y: (screen.y - camera.y) / camera.zoom,
+}),
+[camera],
+);
+
+const screenPt = (e: React.PointerEvent): Pt => {
+const rect = boardWrapRef.current?.getBoundingClientRect();
+return { x: e.clientX - (rect?.left?? 0), y: e.clientY - (rect?.top?? 0)};
+};
+
+useEffect(() => {
+const wrap = boardWrapRef.current;
+if (!wrap) return;
+const onWheel = (e: WheelEvent) => {
+e.preventDefault();
+const rect = wrap.getBoundingClientRect();
+const sx = e.clientX - rect.left;
+const sy = e.clientY - rect.top;
+setBoards((prev) =>
+prev.map((b) => {
+if (b.id!== (activeBoardId?? prev[0]?.id)) return b;
+const cam = b.camera;
+const zoom = Math.min(3, Math.max(0.12, cam.zoom * Math.exp(-e.deltaY * 0.0016)));
+const bx = (sx - cam.x) / cam.zoom;
+const by = (sy - cam.y) / cam.zoom;
+return {...b, camera: { zoom, x: sx - bx * zoom, y: sy - by * zoom}};
+}),
+);
+};
+wrap.addEventListener("wheel", onWheel, { passive: false});
+return () => wrap.removeEventListener("wheel", onWheel);
+}, [activeBoardId]);
+
+const onBoardPointerDown = (e: React.PointerEvent) => {
+if (!board || (e.pointerType === "mouse" && e.button!== 0 && e.button!== 1)) return;
+const sp = screenPt(e);
+pointersRef.current.set(e.pointerId, sp);
+(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+
+if (pointersRef.current.size === 2) {
+const pts = Array.from(pointersRef.current.values());
+const [p1, p2] = pts as [Pt, Pt];
+dragRef.current = {
+kind: "pinch", startScreen: sp, startBoard: toBoard(sp), camStart: camera,
+pinchDist: Math.hypot(p1.x - p2.x, p1.y - p2.y),
+pinchCenter: { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2},
+};
+setDraft(null);
+setCropRect(null);
+return;
+}
+
+const bp = toBoard(sp);
+const target = e.target as HTMLElement;
+const resizeEl = target.closest<HTMLElement>("[data-resize-id]");
+const elNode = target.closest<HTMLElement>("[data-el-id]");
+const elId = elNode?.dataset.elId;
+const el = elId? elements.find((x) => x.id === elId): undefined;
+
+if (tool === "eraser" && el) {
+setElements((els) => els.filter((x) => x.id!== el.id));
+if (selectedId === el.id) setSelectedId(null);
+return;
+}
+if (resizeEl?.dataset.resizeId) {
+const orig = elements.find((x) => x.id === resizeEl.dataset.resizeId);
+if (orig) {
+dragRef.current = {
+kind: "resize", startScreen: sp, startBoard: bp, camStart: camera,
+elId: orig.id, orig,
+};
+return;
+}
+}
+if (tool === "pen") {
+dragRef.current = {
+kind: "pen", startScreen: sp, startBoard: bp, camStart: camera, points: [bp],
+};
+setDraft({
+id: "draft", type: "path", x: bp.x, y: bp.y, w: 1, h: 1,
+points: [bp], color: penColor, author: "user",
+});
+return;
+}
+if (tool === "ellipse" || tool === "rect" || tool === "arrow") {
+dragRef.current = { kind: "shape", startScreen: sp, startBoard: bp, camStart: camera};
+setDraft({
+id: "draft", type: "shape", x: bp.x, y: bp.y, w: 1, h: 1,
+shape: tool, color: penColor, author: "user",
+});
+return;
+}
+if (tool === "crop") {
+dragRef.current = { kind: "crop", startScreen: sp, startBoard: bp, camStart: camera};
+setCropRect({ x: bp.x, y: bp.y, w: 0, h: 0});
+return;
+}
+if (tool === "text" &&!el) {
+const id = newId("text");
+setElements((els) => [
+...els,
+{
+id, type: "text", x: bp.x, y: bp.y, w: 320, h: 44, content: "",
+color: penColor, fontSize: 20, author: "user",
+},
+]);
+setEditingText({ id, value: ""});
+setSelectedId(id);
+return;
+}
+if (tool === "select" && el) {
+setSelectedId(el.id);
+const isHandle =!!target.closest("[data-drag-handle]");
+const draggableBody = el.type === "text" || el.type === "shape" || el.type === "path";
+if (isHandle || draggableBody) {
+dragRef.current = {
+kind: "move", startScreen: sp, startBoard: bp, camStart: camera,
+elId: el.id, orig: el,
+};
+return;
+}
+// card body: let scroll/selection happen, don't pan
+dragRef.current = null;
+return;
+}
+if (tool === "select") setSelectedId(null);
+dragRef.current = { kind: "pan", startScreen: sp, startBoard: bp, camStart: camera};
+};
+
+const onBoardPointerMove = (e: React.PointerEvent) => {
+const sp = screenPt(e);
+if (pointersRef.current.has(e.pointerId)) pointersRef.current.set(e.pointerId, sp);
+const drag = dragRef.current;
+if (!drag ||!board) return;
+
+if (drag.kind === "pinch" && pointersRef.current.size >= 2) {
+const pts = Array.from(pointersRef.current.values());
+const [p1, p2] = pts as [Pt, Pt];
+const dist = Math.hypot(p1.x - p2.x, p1.y - p2.y);
+const center = { x: (p1.x + p2.x) / 2, y: (p1.y + p2.y) / 2};
+const startDist = drag.pinchDist?? dist;
+const startCenter = drag.pinchCenter?? center;
+const zoom = Math.min(3, Math.max(0.12, drag.camStart.zoom * (dist / Math.max(startDist, 1))));
+const bx = (startCenter.x - drag.camStart.x) / drag.camStart.zoom;
+const by = (startCenter.y - drag.camStart.y) / drag.camStart.zoom;
+setCamera({ zoom, x: center.x - bx * zoom, y: center.y - by * zoom});
+return;
+}
+
+const bp = toBoard(sp);
+switch (drag.kind) {
+case "pan":
+setCamera({
+...drag.camStart,
+x: drag.camStart.x + (sp.x - drag.startScreen.x),
+y: drag.camStart.y + (sp.y - drag.startScreen.y),
+});
+break;
+case "move": {
+if (!drag.orig) break;
+const dx = bp.x - drag.startBoard.x;
+const dy = bp.y - drag.startBoard.y;
+const orig = drag.orig;
+setElements((els) => els.map((x) => (x.id === orig.id? shiftEl(orig, dx, dy): x)));
+break;
+}
+case "resize": {
+if (!drag.orig) break;
+const orig = drag.orig;
+setElements((els) =>
+els.map((x) =>
+x.id === orig.id
+? {
+...x,
+w: Math.max(90, orig.w + (bp.x - drag.startBoard.x)),
+h: Math.max(50, orig.h + (bp.y - drag.startBoard.y)),
+}
+: x,
+),
+);
+break;
+}
+case "pen": {
+const points = [...(drag.points?? []), bp];
+drag.points = points;
+setDraft((d) => (d? {...d, points}: d));
+break;
+}
+case "shape": {
+const x = Math.min(drag.startBoard.x, bp.x);
+const y = Math.min(drag.startBoard.y, bp.y);
+setDraft((d) =>
+d
+? {
+...d, x: d.shape === "arrow"? drag.startBoard.x: x,
+y: d.shape === "arrow"? drag.startBoard.y: y,
+w: Math.abs(bp.x - drag.startBoard.x),
+h: Math.abs(bp.y - drag.startBoard.y),
+x2: bp.x, y2: bp.y,
+}
+: d,
+);
+break;
+}
+case "crop": {
+setCropRect({
+x: Math.min(drag.startBoard.x, bp.x),
+y: Math.min(drag.startBoard.y, bp.y),
+w: Math.abs(bp.x - drag.startBoard.x),
+h: Math.abs(bp.y - drag.startBoard.y),
+});
+break;
+}
+default:
+break;
+}
+};
+
+const onBoardPointerUp = (e: React.PointerEvent) => {
+pointersRef.current.delete(e.pointerId);
+const drag = dragRef.current;
+if (pointersRef.current.size > 0) return;
+dragRef.current = null;
+if (!drag ||!board) return;
+
+if (drag.kind === "pen" && draft?.points && draft.points.length > 1) {
+const pts = draft.points;
+const xs = pts.map((p) => p.x);
+const ys = pts.map((p) => p.y);
+const el: BoardEl = {
+id: newId("path"), type: "path",
+x: Math.min(...xs), y: Math.min(...ys),
+w: Math.max(8, Math.max(...xs) - Math.min(...xs)),
+h: Math.max(8, Math.max(...ys) - Math.min(...ys)),
+points: pts, color: penColor, author: "user",
+};
+setElements((els) => [...els, el]);
+setSelectedId(el.id);
+}
+if (drag.kind === "shape" && draft && (draft.w > 8 || draft.h > 8)) {
+const el: BoardEl = {...draft, id: newId("shape")};
+setElements((els) => [...els, el]);
+setSelectedId(el.id);
+}
+if (drag.kind === "crop" && cropRect && cropRect.w > 24 && cropRect.h > 24) {
+const rect = cropRect;
+void captureBoardImage(visibleElements, rect)
+.then((img) => {
+setAttachments((prev) =>
+[...prev, { kind: "image" as const, name: "白板框选截图",...img}].slice(0, 4),
+);
+setTab("chat");
+if (!input.trim()) setInput("这里我没看懂，讲一下");
+showNotice("框选截图已附到对话，发送就能问 AI");
+})
+.catch(() => showNotice("截图失败，再框一次试试"));
+}
+setDraft(null);
+setCropRect(null);
+};
+
+useEffect(() => {
+const onKey = (e: KeyboardEvent) => {
+const t = e.target as HTMLElement;
+if (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable) return;
+if ((e.key === "Delete" || e.key === "Backspace") && selectedId) {
+setElements((els) => els.filter((x) => x.id!== selectedId));
+setSelectedId(null);
+}
+};
+window.addEventListener("keydown", onKey);
+return () => window.removeEventListener("keydown", onKey);
+}, [selectedId, setElements]);
+
+const askAboutSelected = () => {
+if (!selected) return;
+setFocusEl(selected);
+setTab("chat");
+if (!input.trim()) setInput("这里我没看懂，讲一下");
+};
+
+const screenshotWholeBoard = async () => {
+try {
+const img = await captureBoardImage(visibleElements);
+setAttachments((prev) =>
+[...prev, { kind: "image" as const, name: "白板截图",...img}].slice(0, 4),
+);
+setTab("chat");
+showNotice("白板截图已附到对话");
+} catch {
+showNotice("截图失败");
+}
+};
+
+  // ---- board management / transfer / mistakes ----
+  const addBoard = async (name?: string, boardJson?: string) => {
+    if (!activeSessionId) return null;
+    const boardName = name ?? `白板 ${boards.length + 1}`;
+    try {
+      const created = await api.createBoard({ sessionId: activeSessionId, name: boardName, boardJson });
+      const parsed = boardJson ? parseBoardJson(boardJson) : { elements: [], camera: { x: 60, y: 40, zoom: 1 } };
+      const nb: BoardState = { id: created.id, name: created.name, ...parsed };
+      savedBoardRef.current.set(nb.id, JSON.stringify({ elements: nb.elements, camera: nb.camera }));
+      setBoards((prev) => [...prev, nb]);
+      setActiveBoardId(nb.id);
+      return nb;
+    } catch {
+      showNotice("新建白板失败");
+      return null;
+    }
+  };
+
+  const removeBoard = async (id: number) => {
+    if (boards.length <= 1) {
+      showNotice("至少留一块白板");
+      return;
+    }
+    const idx = boards.findIndex((b) => b.id === id);
+    const next = boards.filter((b) => b.id !== id);
+    setBoards(next);
+    if (activeBoardId === id) setActiveBoardId(next[Math.max(0, idx - 1)]?.id ?? next[0]?.id ?? null);
+    try {
+      await api.deleteBoard({ id });
+    } catch {
+      showNotice("删除白板失败，刷新看看");
+    }
+  };
+
+  const exportJson = (all: boolean) => {
+    const payload = {
+      app: "aizhu-xue-bai-ban", version: 1, exportedAt: new Date().toISOString(),
+      boards: (all ? boards : board ? [board] : []).map((b) => ({
+        name: b.name, elements: b.elements, camera: b.camera,
+      })),
+    };
+    downloadBlob(
+      new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" }),
+      all ? "全部白板.json" : `${board?.name ?? "白板"}.json`,
+    );
+    showNotice("JSON 已导出");
+  };
+
+  const importJson = async (file: File) => {
+    try {
+      const data = JSON.parse(await file.text()) as {
+        boards?: { name?: string; elements?: BoardEl[]; camera?: Camera }[];
+        elements?: BoardEl[]; camera?: Camera; name?: string;
+      };
+      const list = Array.isArray(data.boards)
+        ? data.boards
+        : Array.isArray(data.elements)
+          ? [{ name: data.name ?? "导入的白板", elements: data.elements, camera: data.camera }]
+          : [];
+      if (!list.length) throw new Error("empty");
+      for (const item of list) {
+        await addBoard(
+          (item.name ?? "导入的白板").slice(0, 60),
+          JSON.stringify({ elements: item.elements ?? [], camera: item.camera ?? { x: 60, y: 40, zoom: 1 } }),
+        );
+      }
+      showNotice(`导入了 ${list.length} 块白板`);
+      setPanel(null);
+    } catch {
+      showNotice("导入失败：不是有效的白板 JSON 文件");
+    }
+  };
+
+  const mistakesQuery = useQuery({
+    queryKey: ["mistakes"],
+    queryFn: () => api.listMistakes({}),
+    enabled: panel === "mistakes",
+  });
+  const [mistakeSubject, setMistakeSubject] = useState("数学");
+  const [mistakeFilter, setMistakeFilter] = useState("全部");
+  const saveMistake = useMutation({
+    mutationFn: () =>
+      api.addMistake({
+        subject: mistakeSubject,
+        title: board?.name ?? "白板",
+        boardJson: JSON.stringify({ elements: board?.elements ?? [], camera: board?.camera }),
+        note: "",
+      }),
+    onSuccess: () => {
+      setPanel(null);
+      showNotice(`已存入错题本（${mistakeSubject}）`);
+      void queryClient.invalidateQueries({ queryKey: ["mistakes"] });
+    },
+    onError: () => showNotice("存入错题本失败"),
+  });
+
+  const openMistake = async (m: { title: string; boardJson: string }) => {
+    await addBoard(`错题·${m.title}`.slice(0, 60), m.boardJson);
+    setPanel(null);
+    setTab("board");
+    showNotice("错题已打开成一块新白板，复习吧");
+  };
+
+  const [testResult, setTestResult] = useState("");
+  const [testing, setTesting] = useState(false);
+  const testCustomApi = async () => {
+    setTesting(true);
+    setTestResult("");
+    try {
+      const r = await api.testApi({
+        config: {
+          baseUrl: settings.baseUrl, apiKey: settings.apiKey,
+          model: settings.model, temperature: settings.temperature,
+        },
+      });
+      setTestResult(r.message);
+    } catch (e) {
+      setTestResult(e instanceof Error ? e.message : "测试失败");
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  const startQuiz = () => {
+    setQuizAnswering(true);
+    void sendMessage(
+      "出题模式：根据刚才讲的内容，出 1 道同类题（难度相近、换数字/情境），把题目写到白板新卡片上，留出作答区，不要写答案。我在白板上作答，写完点交卷你再批改。",
+      { keepInput: true },
+    );
+  };
+
+  const submitQuiz = async () => {
+    setQuizAnswering(false);
+    try {
+      const img = await captureBoardImage(visibleElements);
+      await sendMessage(
+        "交卷批改：图片是我白板上的作答。批改对错，圈出错的那一步并批注，讲清错因，再给正确答案的简要过程。",
+        { extraAttachments: [{ kind: "image", name: "作答截图", ...img }], keepInput: true },
+      );
+    } catch {
+      showNotice("作答截图失败");
+    }
+  };
+
+  // ---- element rendering ----
+  const badge = (el: BoardEl) => (
+    <span
+      className={`inline-flex shrink-0 items-center rounded-full px-1.5 py-px text-[10px] font-bold text-white ${
+        el.author === "user" ? "bg-[var(--red)]" : "bg-[var(--accent)]"
+      }`}
+    >
+      {el.author === "user" ? "我" : "AI"}
+    </span>
+  );
+
+  const renderShape = (el: BoardEl) => {
+    const color = el.color ?? (el.author === "user" ? RED : INK);
+    const common = {
+      "data-el-id": el.id,
+      stroke: color, strokeWidth: 2.6 / Math.max(camera.zoom, 0.35),
+      fill: "none", strokeLinecap: "round" as const,
+      style: { pointerEvents: "stroke" as const, cursor: tool === "select" ? "move" : undefined },
+    };
+    let node: React.ReactNode = null;
+    if (el.type === "path" && el.points?.length) {
+      node = (
+        <polyline
+          {...common}
+          points={el.points.map((p) => `${p.x},${p.y}`).join(" ")}
+          strokeLinejoin="round"
+        />
+      );
+    } else if (el.shape === "ellipse") {
+      node = <ellipse {...common} cx={el.x + el.w / 2} cy={el.y + el.h / 2} rx={el.w / 2} ry={el.h / 2} />;
+    } else if (el.shape === "rect") {
+      node = <rect {...common} x={el.x} y={el.y} width={el.w} height={el.h} rx={6} />;
+    } else if (el.shape === "underline") {
+      node = <line {...common} x1={el.x} y1={el.y + el.h} x2={el.x + el.w} y2={el.y + el.h} />;
+    } else {
+      const x2 = el.x2 ?? el.x + el.w;
+      const y2 = el.y2 ?? el.y + el.h;
+      const ang = Math.atan2(y2 - el.y, x2 - el.x);
+      const ah = 15;
+      node = (
+        <g {...common}>
+          <line x1={el.x} y1={el.y} x2={x2} y2={y2} />
+          {el.shape === "arrow" && (
+            <>
+              <line x1={x2} y1={y2} x2={x2 - ah * Math.cos(ang - 0.42)} y2={y2 - ah * Math.sin(ang - 0.42)} />
+              <line x1={x2} y1={y2} x2={x2 - ah * Math.cos(ang + 0.42)} y2={y2 - ah * Math.sin(ang + 0.42)} />
+            </>
+          )}
+        </g>
+      );
+    }
+    return (
+      <g key={el.id}>
+        {selectedId === el.id && (
+          <rect
+            x={el.x - 6} y={el.y - 6} width={el.w + 12} height={el.h + 12}
+            fill="none" stroke="var(--red)" strokeDasharray="6 5"
+            strokeWidth={1.6 / Math.max(camera.zoom, 0.35)} rx={8}
+            style={{ pointerEvents: "none" }}
+          />
+        )}
+        {node}
+        {el.label && (
+          <text
+            x={el.x} y={el.y - 10} fill={color} fontSize={17} fontWeight={600}
+            style={{ fontFamily: "'STKaiti','KaiTi',serif", pointerEvents: "none" }}
+          >
+            {el.label}
+          </text>
+        )}
+      </g>
+    );
+  };
+
+  const renderCard = (el: BoardEl) => {
+    const isSelected = selectedId === el.id;
+    if (el.type === "text") {
+      return (
+        <div
+          key={el.id}
+          data-el-id={el.id}
+          className="board-el-in absolute"
+          style={{ left: el.x, top: el.y, width: el.w, minHeight: el.h }}
+          onDoubleClick={() => setEditingText({ id: el.id, value: el.content ?? "" })}
+        >
+          {editingText?.id === el.id ? (
+            <textarea
+              aria-label="编辑批注文字"
+              autoFocus
+              value={editingText.value}
+              onChange={(e) => setEditingText({ id: el.id, value: e.target.value })}
+              onBlur={() => {
+                const value = editingText.value.trim();
+                setElements((els) =>
+                  value
+                    ? els.map((x) => (x.id === el.id ? { ...x, content: value } : x))
+                    : els.filter((x) => x.id !== el.id),
+                );
+                setEditingText(null);
+              }}
+              onPointerDown={(e) => e.stopPropagation()}
+              className="font-hand w-full rounded-lg border-2 border-dashed border-[var(--red)] bg-[var(--card)] p-2 outline-none"
+              style={{ color: el.color ?? RED, fontSize: el.fontSize ?? 20 }}
+              rows={2}
+            />
+          ) : (
+            <div
+              className={`font-hand flex items-start gap-1.5 whitespace-pre-wrap ${
+                isSelected ? "rounded-lg outline-2 outline-dashed outline-[var(--red)]" : ""
+              }`}
+              style={{ color: el.color ?? RED, fontSize: el.fontSize ?? 20, lineHeight: 1.35 }}
+            >
+              {el.author === "user" && badge(el)}
+              <span>{el.content}</span>
+            </div>
+          )}
+        </div>
+      );
+    }
+    return (
+      <div
+        key={el.id}
+        data-el-id={el.id}
+        className={`board-el-in absolute flex flex-col overflow-hidden rounded-xl border bg-[var(--card)] shadow-[0_2px_14px_rgba(30,40,60,0.10)] ${
+          isSelected ? "border-[var(--red)] ring-2 ring-[var(--red)]/40" : "border-[var(--border)]"
+        } ${el.author === "user" ? "border-l-4 border-l-[var(--red)]" : "border-l-4 border-l-[var(--accent)]"}`}
+        style={{ left: el.x, top: el.y, width: el.w, height: el.h }}
+      >
+        <div
+          data-drag-handle
+          className="flex shrink-0 cursor-move items-center gap-2 border-b border-[var(--border)] bg-black/[0.03] px-3 py-1.5 select-none dark:bg-white/[0.04]"
+          style={{ touchAction: "none" }}
+        >
+          {badge(el)}
+          <span className="font-hand min-w-0 flex-1 truncate text-[15px] font-bold">
+            {el.title ?? (el.type === "html" ? "交互演示" : el.type === "image" ? "图片" : el.type === "document" ? "文档" : "板书")}
+          </span>
+          {el.type === "html" && (
+            <button
+              type="button"
+              aria-label={htmlInteractiveId === el.id ? "锁定 HTML 组件" : "操作 HTML 组件"}
+              className="rounded-md px-2 py-0.5 text-xs font-medium text-[var(--accent)] hover:bg-black/5"
+              onPointerDown={(e) => e.stopPropagation()}
+              onClick={() => setHtmlInteractiveId(htmlInteractiveId === el.id ? null : el.id)}
+            >
+              {htmlInteractiveId === el.id ? "锁定" : "点我操作"}
+            </button>
+          )}
+        </div>
+        <div className="board-card-scroll min-h-0 flex-1 overflow-auto" style={{ touchAction: "pan-y" }}>
+          {el.type === "image" && el.url ? (
+            <img src={el.url} alt={el.title ?? "白板图片"} className="h-full w-full object-contain" draggable={false} />
+          ) : el.type === "html" ? (
+            <iframe
+              title={el.title ?? "HTML 演示"}
+              sandbox="allow-scripts"
+              srcDoc={el.content ?? ""}
+              className="h-full w-full border-0 bg-white"
+              style={{ pointerEvents: htmlInteractiveId === el.id ? "auto" : "none" }}
+            />
+          ) : (
+            <Markdown text={el.content ?? ""} className="px-4 py-3 text-[15px] text-[var(--text)]" />
+          )}
+        </div>
+        {isSelected && (
+          <div
+            data-resize-id={el.id}
+            aria-label="拖动改大小"
+            className="absolute right-0 bottom-0 h-6 w-6 cursor-nwse-resize"
+            style={{ touchAction: "none" }}
+          >
+            <div className="absolute right-1 bottom-1 h-3.5 w-3.5 rounded-sm border-2 border-[var(--red)] bg-[var(--card)]" />
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const toolBtn = (t: Tool, label: string, Icon: typeof MousePointer2) => (
+    <button
+      key={t}
+      type="button"
+      aria-label={label}
+      title={label}
+      onClick={() => setTool(t)}
+      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition ${
+        tool === t
+          ? "bg-[var(--accent)] text-[var(--on-accent)] shadow"
+          : "text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+      }`}
+    >
+      <Icon size={18} />
+    </button>
+  );
+
+  const examples = [
+    "讲一下导数的几何意义，在白板上画图",
+    "这道题：已知 f(x)=x³-3x，求单调区间，板书步骤",
+    "用 HTML 做一个正弦函数图像，能拖动改振幅和周期",
+    "把三角函数公式整理成一张表放白板上",
+  ];
+
+  return (
+    <div className="flex h-dvh flex-col bg-[var(--bg)] text-[var(--text)]">
+      <div className="app-shell">
+        {/* ---------- board pane ---------- */}
+        <section className={`board-pane ${tab === "chat" ? "pane-hidden" : ""}`} aria-label="白板">
+          <div className="pt-safe shrink-0 border-b border-[var(--border)] bg-[var(--surface)]">
+            {/* board tabs */}
+            <div className="flex items-center gap-1.5 overflow-x-auto px-2.5 pt-2">
+              <Layers size={15} className="shrink-0 text-[var(--dim)]" />
+              {boards.map((b) => (
+                <div
+                  key={b.id}
+                  className={`group flex shrink-0 items-center gap-1 rounded-t-lg px-2.5 py-1.5 text-sm ${
+                    b.id === board?.id
+                      ? "bg-[var(--board)] font-semibold shadow-[inset_0_0_0_1px_var(--border)]"
+                      : "text-[var(--dim)] hover:bg-black/5 dark:hover:bg-white/10"
+                  }`}
+                >
+                  <button
+                    type="button"
+                    aria-label={`切换到白板 ${b.name}`}
+                    onClick={() => { setActiveBoardId(b.id); setSelectedId(null); }}
+                    onDoubleClick={() => setRenamingBoard(b.name)}
+                    className="max-w-36 truncate"
+                  >
+                    {b.name}
+                  </button>
+                  {b.id === board?.id && (
+                    <>
+                      <button
+                        type="button" aria-label="重命名白板" title="重命名"
+                        className="rounded p-0.5 text-[var(--dim)] hover:text-[var(--text)]"
+                        onClick={() => setRenamingBoard(b.name)}
+                      >
+                        <Pencil size={13} />
+                      </button>
+                      {boards.length > 1 && (
+                        <button
+                          type="button" aria-label="删除这块白板" title="删除这块白板"
+                          className="rounded p-0.5 text-[var(--dim)] hover:text-[var(--red)]"
+                          onClick={() => void removeBoard(b.id)}
+                        >
+                          <X size={13} />
+                        </button>
+                      )}
+                    </>
+                  )}
+                </div>
+              ))}
+              <button
+                type="button" aria-label="新建白板" title="新建白板"
+                onClick={() => void addBoard()}
+                className="flex shrink-0 items-center gap-0.5 rounded-lg px-2 py-1.5 text-sm text-[var(--accent)] hover:bg-black/5 dark:hover:bg-white/10"
+              >
+                <Plus size={15} /> 新白板
+              </button>
+              {renamingBoard !== null && board && (
+                <form
+                  className="flex shrink-0 items-center gap-1"
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    const name = renamingBoard.trim().slice(0, 60);
+                    if (name) {
+                      updateBoard(board.id, (b) => ({ ...b, name }));
+                      void api.renameBoard({ id: board.id, name }).catch(() => showNotice("改名保存失败"));
+                    }
+                    setRenamingBoard(null);
+                  }}
+                >
+                  <input
+                    aria-label="白板新名字" autoFocus value={renamingBoard}
+                    onChange={(e) => setRenamingBoard(e.target.value)}
+                    className="w-32 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-sm outline-none"
+                  />
+                  <button type="submit" aria-label="确认改名" className="rounded-md bg-[var(--accent)] px-2 py-1 text-sm text-[var(--on-accent)]">
+                    <Check size={14} />
+                  </button>
+                </form>
+              )}
+            </div>
+            {/* toolbar */}
+            <div className="flex flex-wrap items-center gap-1 px-2.5 py-1.5">
+              {toolBtn("select", "选择/拖动元素", MousePointer2)}
+              {toolBtn("pan", "拖动画布", Hand)}
+              {toolBtn("pen", "画笔批注", PenLine)}
+              {toolBtn("ellipse", "圈一块", Circle)}
+              {toolBtn("rect", "矩形框", Square)}
+              {toolBtn("arrow", "箭头", ArrowUpRight)}
+              {toolBtn("text", "写批注文字", Type)}
+              {toolBtn("crop", "框选截图问 AI", Crop)}
+              {toolBtn("eraser", "橡皮（点元素删除）", Eraser)}
+              <span className="mx-1 h-6 w-px shrink-0 bg-[var(--border)]" />
+              {COLORS.map((c) => (
+                <button
+                  key={c} type="button" aria-label={`批注颜色 ${c}`} title="批注颜色"
+                  onClick={() => setPenColor(c)}
+                  className={`h-7 w-7 shrink-0 rounded-full border-2 transition ${penColor === c ? "scale-110 border-[var(--text)]" : "border-white shadow"}`}
+                  style={{ background: c, minHeight: 28 }}
+                />
+              ))}
+              <span className="mx-1 h-6 w-px shrink-0 bg-[var(--border)]" />
+              <div className="flex shrink-0 overflow-hidden rounded-lg border border-[var(--border)] text-xs" role="group" aria-label="图层显示">
+                {([["all", "全部"], ["ai", "只看AI"], ["user", "只看我的"]] as [Layer, string][]).map(([v, label]) => (
+                  <button
+                    key={v} type="button" aria-label={`图层：${label}`}
+                    onClick={() => setLayer(v)}
+                    className={`px-2 py-1.5 ${layer === v ? "bg-[var(--accent)] font-semibold text-[var(--on-accent)]" : "text-[var(--dim)]"}`}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+              <span className="mx-1 h-6 w-px shrink-0 bg-[var(--border)]" />
+              <button type="button" aria-label="缩小" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 dark:hover:bg-white/10"
+                onClick={() => setCamera({ ...camera, zoom: Math.max(0.12, camera.zoom / 1.25) })}>
+                <ZoomOut size={17} />
+              </button>
+              <span className="w-11 shrink-0 text-center text-xs text-[var(--dim)]">{Math.round(camera.zoom * 100)}%</span>
+              <button type="button" aria-label="放大" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 dark:hover:bg-white/10"
+                onClick={() => setCamera({ ...camera, zoom: Math.min(3, camera.zoom * 1.25) })}>
+                <ZoomIn size={17} />
+              </button>
+              <button type="button" aria-label="回到全部内容" title="回到全部内容"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 dark:hover:bg-white/10"
+                onClick={() => {
+                  if (!elements.length) { setCamera({ x: 60, y: 40, zoom: 1 }); return; }
+                  fitCamera({
+                    x: Math.min(...elements.map((e) => e.x)) - 30,
+                    y: Math.min(...elements.map((e) => e.y)) - 30,
+                    w: Math.max(...elements.map((e) => e.x + e.w)) - Math.min(...elements.map((e) => e.x)) + 60,
+                    h: Math.max(...elements.map((e) => e.y + e.h)) - Math.min(...elements.map((e) => e.y)) + 60,
+                  });
+                }}>
+                <Maximize size={16} />
+              </button>
+              <span className="mx-1 h-6 w-px shrink-0 bg-[var(--border)]" />
+              <button type="button" aria-label="往白板贴图片或文档" title="往白板贴图片/文档"
+                className="flex h-9 shrink-0 items-center gap-1 rounded-lg px-2 text-sm text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+                onClick={() => boardFileRef.current?.click()}>
+                <ImagePlus size={17} /><span className="hidden lg:inline">贴图/文档</span>
+              </button>
+              <input
+                ref={boardFileRef} type="file" multiple accept="image/*,.txt,.md,.csv,.json" className="hidden"
+                aria-label="选择要贴到白板的文件"
+                onChange={(e) => { if (e.target.files) void placeFilesOnBoard(e.target.files); e.target.value = ""; }}
+              />
+              <button type="button" aria-label="截图整块白板发给 AI" title="截图整板问 AI"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+                onClick={() => void screenshotWholeBoard()}>
+                <CameraIcon size={17} />
+              </button>
+              <button type="button" aria-label="存入错题本" title="存入错题本"
+                className="flex h-9 shrink-0 items-center gap-1 rounded-lg px-2 text-sm text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+                onClick={() => setPanel("saveMistake")}>
+                <BookmarkPlus size={17} /><span className="hidden lg:inline">存错题</span>
+              </button>
+              <button type="button" aria-label="导入导出白板" title="导入/导出"
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+                onClick={() => setPanel("transfer")}>
+                <Download size={17} />
+              </button>
+              <button
+                type="button" aria-label={confirmClear ? "确认清空白板" : "清空白板"}
+                title="清空白板"
+                className={`flex h-9 shrink-0 items-center gap-1 rounded-lg px-2 text-sm ${confirmClear ? "bg-[var(--red)] font-semibold text-white" : "text-[var(--dim)] hover:bg-black/5 hover:text-[var(--red)] dark:hover:bg-white/10"}`}
+                onClick={() => {
+                  if (confirmClear) {
+                    setElements(() => []);
+                    setSelectedId(null);
+                    setConfirmClear(false);
+                  } else {
+                    setConfirmClear(true);
+                    window.setTimeout(() => setConfirmClear(false), 3000);
+                  }
+                }}>
+                <Trash2 size={16} />{confirmClear && "确认清空？"}
+              </button>
+            </div>
+          </div>
+
+          {/* canvas */}
+          <div
+            ref={boardWrapRef}
+            role="application"
+            aria-label="无限白板，可拖动缩放批注"
+            className="relative min-h-0 flex-1 overflow-hidden"
+            style={{
+              backgroundColor: "var(--board)",
+              backgroundImage: "radial-gradient(circle, var(--dot) 1.3px, transparent 1.3px)",
+              backgroundSize: `${28 * camera.zoom}px ${28 * camera.zoom}px`,
+              backgroundPosition: `${camera.x}px ${camera.y}px`,
+              touchAction: "none",
+              cursor: tool === "pan" ? "grab" : tool === "select" ? "default" : "crosshair",
+            }}
+            onPointerDown={onBoardPointerDown}
+            onPointerMove={onBoardPointerMove}
+            onPointerUp={onBoardPointerUp}
+            onPointerCancel={onBoardPointerUp}
+            onDragOver={(e) => e.preventDefault()}
+            onDrop={(e) => {
+              e.preventDefault();
+              if (e.dataTransfer.files.length) {
+                void placeFilesOnBoard(e.dataTransfer.files, toBoard(screenPt(e as unknown as React.PointerEvent)));
+              }
+            }}
+          >
+            <div
+              className="absolute top-0 left-0 h-0 w-0"
+              style={{ transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})`, transformOrigin: "0 0" }}
+            >
+              <svg className="absolute top-0 left-0 overflow-visible" width={1} height={1} aria-hidden>
+                {visibleElements.filter((e) => e.type === "shape" || e.type === "path").map(renderShape)}
+                {draft && renderShape(draft)}
+              </svg>
+              {visibleElements.filter((e) => e.type !== "shape" && e.type !== "path").map(renderCard)}
+              {cropRect && (
+                <div
+                  className="pointer-events-none absolute rounded border-2 border-dashed border-[var(--red)] bg-[var(--red)]/10"
+                  style={{ left: cropRect.x, top: cropRect.y, width: cropRect.w, height: cropRect.h }}
+                />
+              )}
+            </div>
+
+            {elements.length === 0 && (
+              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center">
+                <GraduationCap size={40} className="text-[var(--dim)]" />
+                <p className="font-hand text-xl font-bold">白板空着呢</p>
+                <p className="max-w-sm text-sm text-[var(--dim)]">
+                  在右边问 AI 一道题、拍张错题发过去，它会在这块白板上板书、画图、红笔批注。
+                  你也能用画笔圈住没看懂的地方问它。
+                </p>
+                <div className="pointer-events-auto flex max-w-md flex-wrap justify-center gap-2">
+                  {examples.map((ex) => (
+                    <button
+                      key={ex} type="button"
+                      className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-sm shadow-sm hover:border-[var(--accent)]"
+                      onClick={() => { setTab("chat"); void sendMessage(ex, { keepInput: true }); }}
+                    >
+                      {ex}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {selected && (
+              <div className="absolute bottom-3 left-1/2 flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 shadow-lg">
+                <span className="pl-1 text-xs text-[var(--dim)]">
+                  {selected.author === "user" ? "我" : "AI"}的{selected.type === "shape" || selected.type === "path" ? "批注" : "内容"}
+                </span>
+                <button type="button" onClick={askAboutSelected}
+                  className="flex items-center gap-1 rounded-full bg-[var(--red)] px-3 py-1.5 text-sm font-semibold text-white">
+                  <Sparkles size={14} /> 问 AI 这里
+                </button>
+                <button type="button" aria-label="删除选中元素"
+                  className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--dim)] hover:bg-black/5 hover:text-[var(--red)]"
+                  onClick={() => { setElements((els) => els.filter((x) => x.id !== selected.id)); setSelectedId(null); }}>
+                  <Trash2 size={15} />
+                </button>
+              </div>
+            )}
+          </div>
+        </section>
+
+        {/* ---------- chat pane ---------- */}
+        <section
+          className={`chat-pane border-l border-[var(--border)] bg-[var(--surface)] ${tab === "board" ? "pane-hidden" : ""}`}
+          aria-label="AI 对话区"
+        >
+          <div className="pt-safe flex shrink-0 items-center gap-1 border-b border-[var(--border)] px-3 py-2">
+            <button type="button" aria-label="历史会话" title="历史会话"
+              className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+              onClick={() => setPanel("history")}>
+              <History size={18} />
+            </button>
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-sm font-semibold">{sessionTitle}</div>
+              <div className="truncate text-xs text-[var(--dim)]">
+                {settings.mode === "custom" ? `自定义 API · ${settings.model || "未填模型"}` : "内置模型"} · 白板「{board?.name ?? ""}」
+              </div>
+            </div>
+            <button type="button" aria-label="新会话" title="新会话"
+              className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+              onClick={() => createSession.mutate()}>
+              <Plus size={18} />
+            </button>
+            <button
+              type="button"
+              aria-label={settings.autoSpeak ? "关闭 AI 自动朗读" : "开启 AI 自动朗读"}
+              title={settings.autoSpeak ? "自动朗读：开" : "自动朗读：关"}
+              className={`flex h-9 w-9 items-center justify-center rounded-lg ${settings.autoSpeak ? "bg-[var(--accent)] text-[var(--on-accent)]" : "text-[var(--dim)] hover:bg-black/5 dark:hover:bg-white/10"}`}
+              onClick={() => {
+                const next = !settings.autoSpeak;
+                setSettings((s) => ({ ...s, autoSpeak: next }));
+                if (!next) stopSpeak();
+                showNotice(next ? "AI 回复会自动朗读" : "已关闭自动朗读");
+              }}>
+              {settings.autoSpeak ? <Volume2 size={18} /> : <VolumeX size={18} />}
+            </button>
+            {speaking && (
+              <button type="button" aria-label="停止朗读" title="停止朗读"
+                className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--red)] text-white"
+                onClick={stopSpeak}>
+                <CircleStop size={18} />
+              </button>
+            )}
+            <button type="button" aria-label="错题本" title="错题本"
+              className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+              onClick={() => setPanel("mistakes")}>
+              <BookOpenCheck size={18} />
+            </button>
+            <button type="button" aria-label="设置（自定义 API 与语音）" title="设置"
+              className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+              onClick={() => setPanel("settings")}>
+              <Settings size={18} />
+            </button>
+          </div>
+
+          <div ref={chatScrollRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3">
+            {messages.length === 0 && (
+              <div className="pt-6 text-center text-sm text-[var(--dim)]">
+                <p className="font-hand text-lg font-bold text-[var(--text)]">问我一道题吧</p>
+                <p className="mx-auto mt-1 max-w-xs">
+                  打字、语音、拍错题图片都行。讲解会写到左边白板上，你圈哪我讲哪。
+                </p>
+              </div>
+            )}
+            {messages.map((m) => (
+              <div key={m.id} className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}>
+                <div
+                  className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-[15px] leading-relaxed shadow-sm ${
+                    m.role === "user"
+                      ? "rounded-br-md bg-[var(--accent)] text-[var(--on-accent)]"
+                      : "rounded-bl-md border border-[var(--border)] bg-[var(--card)]"
+                  }`}
+                >
+                  {m.imageUrls.length > 0 && (
+                    <div className="mb-2 flex flex-wrap gap-1.5">
+                      {m.imageUrls.map((url, i) => (
+                        <img key={i} src={url} alt="发送的图片" className="max-h-40 rounded-lg object-contain" />
+                      ))}
+                    </div>
+                  )}
+                  {m.role === "assistant" ? (
+                    <Markdown text={m.content} />
+                  ) : (
+                    <div className="whitespace-pre-wrap">{m.content}</div>
+                  )}
+                  {m.role === "assistant" && (
+                    <button
+                      type="button" aria-label="朗读这条回复"
+                      className="mt-1.5 flex items-center gap-1 rounded-full px-2 py-0.5 text-xs text-[var(--dim)] hover:bg-black/5 hover:text-[var(--accent)] dark:hover:bg-white/10"
+                      onClick={() => speak(m.content)}>
+                      <Play size={12} /> 朗读
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+            {thinking && (
+              <div className="flex justify-start">
+                <div className="flex items-center gap-1.5 rounded-2xl rounded-bl-md border border-[var(--border)] bg-[var(--card)] px-3.5 py-3 text-sm text-[var(--dim)]">
+                  老师在白板上写
+                  {[0, 1, 2].map((i) => (
+                    <span key={i} className="thinking-dot inline-block h-1.5 w-1.5 rounded-full bg-[var(--accent)]" style={{ animationDelay: `${i * 0.18}s` }} />
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <div className="shrink-0 border-t border-[var(--border)] px-3 pt-2 pb-2">
+            <div className="mb-2 flex flex-wrap gap-1.5">
+              {!quizAnswering ? (
+                <button type="button" onClick={startQuiz} disabled={thinking}
+                  className="flex items-center gap-1 rounded-full border border-[var(--border)] px-3 py-1.5 text-sm hover:border-[var(--accent)] disabled:opacity-50">
+                  <GraduationCap size={15} /> 出同类题
+                </button>
+              ) : (
+                <button type="button" onClick={() => void submitQuiz()} disabled={thinking}
+                  className="flex items-center gap-1 rounded-full bg-[var(--red)] px-3 py-1.5 text-sm font-semibold text-white disabled:opacity-50">
+                  <ClipboardCheck size={15} /> 交卷批改（在白板上作答）
+                </button>
+              )}
+              <button type="button" disabled={thinking}
+                className="rounded-full border border-[var(--border)] px-3 py-1.5 text-sm hover:border-[var(--accent)] disabled:opacity-50"
+                onClick={() => void sendMessage("把刚才讲的整理成思维导图放到白板上", { keepInput: true })}>
+                整理思维导图
+              </button>
+              <button type="button" disabled={thinking}
+                className="rounded-full border border-[var(--border)] px-3 py-1.5 text-sm hover:border-[var(--accent)] disabled:opacity-50"
+                onClick={() => void sendMessage("换个更通俗的讲法，再讲一遍刚才的", { keepInput: true })}>
+                换个讲法
+              </button>
+            </div>
+
+            {focusEl && (
+              <div className="mb-2 flex items-center gap-2 rounded-lg bg-[var(--red)]/10 px-2.5 py-1.5 text-sm text-[var(--red)]">
+                <Circle size={14} />
+                <span className="min-w-0 flex-1 truncate">
+                  已圈选白板一处{focusEl.label ? `：「${focusEl.label}」` : focusEl.title ? `：《${focusEl.title}》` : ""}，发送时会指给 AI 看
+                </span>
+                <button type="button" aria-label="取消圈选" onClick={() => setFocusEl(null)} className="rounded p-0.5">
+                  <X size={14} />
+                </button>
+              </div>
+            )}
+            {attachments.length > 0 && (
+              <div className="mb-2 flex flex-wrap gap-2">
+                {attachments.map((a, i) => (
+                  <div key={i} className="relative">
+                    {a.kind === "image" ? (
+                      <img src={a.previewUrl} alt={a.name} className="h-16 w-16 rounded-lg border border-[var(--border)] object-cover" />
+                    ) : (
+                      <div className="flex h-16 w-16 flex-col items-center justify-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--card)] px-1 text-center">
+                        <FileUp size={18} className="text-[var(--dim)]" />
+                        <span className="w-full truncate text-[10px]">{a.name}</span>
+                      </div>
+                    )}
+                    <button
+                      type="button" aria-label={`移除附件 ${a.name}`}
+                      className="absolute -top-1.5 -right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--text)] text-[var(--surface)]"
+                      onClick={() => setAttachments((prev) => prev.filter((_, j) => j !== i))}>
+                      <X size={12} />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="flex items-end gap-1.5">
+              <button type="button" aria-label="上传图片或文档" title="上传图片/文档"
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+                onClick={() => attachInputRef.current?.click()}>
+                <Paperclip size={19} />
+              </button>
+              <input
+                ref={attachInputRef} type="file" multiple accept="image/*,.txt,.md,.csv,.json" className="hidden"
+                aria-label="选择图片或文档"
+                onChange={(e) => { if (e.target.files) void addChatFiles(e.target.files); e.target.value = ""; }}
+              />
+              <textarea
+                aria-label="向 AI 提问"
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void sendMessage(input);
+                  }
+                }}
+                placeholder="问一道题，或说说哪一步没懂…"
+                rows={2}
+                className="min-h-10 flex-1 resize-none rounded-2xl border border-[var(--border)] bg-[var(--card)] px-3.5 py-2.5 text-[15px] outline-none focus:border-[var(--accent)]"
+              />
+              <button
+                type="button" aria-label={listening ? "停止语音输入" : "语音输入"} title="语音输入"
+                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${listening ? "animate-pulse bg-[var(--red)] text-white" : "text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"}`}
+                onClick={toggleListening}>
+                {listening ? <MicOff size={19} /> : <Mic size={19} />}
+              </button>
+              <button
+                type="button" aria-label="发送" title="发送"
+                disabled={thinking || (!input.trim() && !attachments.length)}
+                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--on-accent)] shadow disabled:opacity-40"
+                onClick={() => void sendMessage(input)}>
+                <Send size={18} />
+              </button>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      {/* mobile portrait tabs */}
+      <nav className="mobile-tabs pb-safe shrink-0 border-t border-[var(--border)] bg-[var(--surface)]" aria-label="切换白板与对话">
+        {([["board", "白板"], ["chat", "对话"]] as const).map(([v, label]) => (
+          <button
+            key={v} type="button" aria-label={`切换到${label}`}
+            onClick={() => setTab(v)}
+            className={`relative flex-1 py-3 text-[15px] ${tab === v ? "font-bold text-[var(--accent)]" : "text-[var(--dim)]"}`}
+          >
+            {label}
+            {v === "chat" && thinking && <span className="ml-1 inline-block h-2 w-2 rounded-full bg-[var(--red)]" />}
+          </button>
+        ))}
+      </nav>
+
+      {notice && (
+        <div role="status" className="fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-full bg-[var(--text)] px-4 py-2 text-sm text-[var(--surface)] shadow-lg">
+          {notice}
+        </div>
+      )}
+
+      {panel && (
+        <div className="fixed inset-0 z-40 flex items-end justify-center bg-black/40 sm:items-center" role="dialog" aria-modal="true">
+          <div className="max-h-[88dvh] w-full max-w-lg overflow-y-auto rounded-t-3xl bg-[var(--surface)] p-5 shadow-2xl sm:rounded-3xl">
+            <div className="mb-4 flex items-center justify-between">
+              <h2 className="font-hand text-xl font-bold">
+                {panel === "settings" && "设置"}
+                {panel === "history" && "历史会话"}
+                {panel === "mistakes" && "错题本"}
+                {panel === "transfer" && "导入 / 导出白板"}
+                {panel === "saveMistake" && "存入错题本"}
+              </h2>
+              <button type="button" aria-label="关闭面板" onClick={() => setPanel(null)}
+                className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--dim)] hover:bg-black/5 dark:hover:bg-white/10">
+                <X size={19} />
+              </button>
+            </div>
+
+            {panel === "settings" && (
+              <div className="space-y-4 text-sm">
+                <div>
+                  <div className="mb-2 font-semibold">AI 来源</div>
+                  <div className="flex overflow-hidden rounded-xl border border-[var(--border)]">
+                    {([["builtin", "内置模型（免填）"], ["custom", "自定义 API"]] as const).map(([v, label]) => (
+                      <button key={v} type="button" aria-label={label}
+                        onClick={() => setSettings((s) => ({ ...s, mode: v }))}
+                        className={`flex-1 py-2.5 ${settings.mode === v ? "bg-[var(--accent)] font-semibold text-[var(--on-accent)]" : "text-[var(--dim)]"}`}>
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {settings.mode === "custom" && (
+                  <>
+                    <div className="flex flex-wrap gap-1.5">
+                      {PRESETS.map((p) => (
+                        <button key={p.name} type="button" aria-label={`预设 ${p.name}`}
+                          className="rounded-full border border-[var(--border)] px-3 py-1.5 hover:border-[var(--accent)]"
+                          onClick={() => setSettings((s) => ({ ...s, baseUrl: p.baseUrl, model: p.model }))}>
+                          {p.name}
+                        </button>
+                      ))}
+                    </div>
+                    <label className="block">
+                      <span className="mb-1 block text-[var(--dim)]">Base URL（OpenAI 兼容，如 https://api.deepseek.com/v1）</span>
+                      <input {...FIELDS.testApi.config.baseUrl} aria-label="API Base URL" value={settings.baseUrl}
+                        onChange={(e) => setSettings((s) => ({ ...s, baseUrl: e.target.value }))}
+                        placeholder="https://…/v1"
+                        className="w-full rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2.5 outline-none focus:border-[var(--accent)]" />
+                    </label>
+                    <label className="block">
+                      <span className="mb-1 block text-[var(--dim)]">API Key（只存在这台设备的浏览器里）</span>
+                      <input {...FIELDS.testApi.config.apiKey} aria-label="API Key" type="password" value={settings.apiKey}
+                        onChange={(e) => setSettings((s) => ({ ...s, apiKey: e.target.value }))}
+                        placeholder="sk-…"
+                        className="w-full rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2.5 outline-none focus:border-[var(--accent)]" />
+                    </label>
+                    <label className="block">
+                      <span className="mb-1 block text-[var(--dim)]">模型名（要支持看图才能讲图片题）</span>
+                      <input {...FIELDS.testApi.config.model} aria-label="模型名" value={settings.model}
+                        onChange={(e) => setSettings((s) => ({ ...s, model: e.target.value }))}
+                        placeholder="gpt-4o-mini"
+                        className="w-full rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2.5 outline-none focus:border-[var(--accent)]" />
+                    </label>
+                    <label className="block">
+                      <span className="mb-1 block text-[var(--dim)]">温度 {settings.temperature.toFixed(1)}</span>
+                      <input aria-label="温度" type="range" min={0} max={1.5} step={0.1} value={settings.temperature}
+                        onChange={(e) => setSettings((s) => ({ ...s, temperature: Number(e.target.value) }))}
+                        className="w-full accent-[var(--accent)]" />
+                    </label>
+                    <button type="button" onClick={() => void testCustomApi()} disabled={testing}
+                      className="w-full rounded-xl border border-[var(--accent)] py-2.5 font-semibold text-[var(--accent)] disabled:opacity-50">
+                      {testing ? "测试中…" : "测试连接"}
+                    </button>
+                    {testResult && <p role="status" className="rounded-xl bg-black/[0.04] px-3 py-2.5 dark:bg-white/[0.06]">{testResult}</p>}
+                  </>
+                )}
+                <div className="border-t border-[var(--border)] pt-4">
+                  <div className="mb-2 font-semibold">语音</div>
+                  <label className="flex items-center justify-between py-1.5">
+                    <span>AI 回复自动朗读</span>
+                    <input aria-label="AI 回复自动朗读" type="checkbox" checked={settings.autoSpeak}
+                      onChange={(e) => setSettings((s) => ({ ...s, autoSpeak: e.target.checked }))}
+                      className="h-5 w-5 accent-[var(--accent)]" />
+                  </label>
+                  <label className="block py-1.5">
+                    <span className="mb-1 block text-[var(--dim)]">朗读语速 {settings.voiceRate.toFixed(1)}x</span>
+                    <input aria-label="朗读语速" type="range" min={0.6} max={1.6} step={0.1} value={settings.voiceRate}
+                      onChange={(e) => setSettings((s) => ({ ...s, voiceRate: Number(e.target.value) }))}
+                      className="w-full accent-[var(--accent)]" />
+                  </label>
+                  <button type="button" className="mt-1 rounded-full border border-[var(--border)] px-3 py-1.5"
+                    onClick={() => speak("你好，我是你的助学老师，把不会的题发给我吧")}>
+                    试听一句
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {panel === "history" && (
+              <div className="space-y-1.5">
+                {(sessionsQuery.data?.sessions ?? []).map((s) => (
+                  <div key={s.id} className={`flex items-center gap-2 rounded-xl px-3 py-2.5 ${s.id === activeSessionId ? "bg-[var(--accent)]/10" : "hover:bg-black/[0.04] dark:hover:bg-white/[0.06]"}`}>
+                    <button type="button" aria-label={`打开会话 ${s.title}`} className="min-w-0 flex-1 text-left"
+                      onClick={() => {
+                        if (s.id !== activeSessionId) {
+                          loadedSessionRef.current = null;
+                          setActiveSessionId(s.id);
+                        }
+                        setPanel(null);
+                      }}>
+                      <div className="truncate font-medium">{s.title}</div>
+                      <div className="text-xs text-[var(--dim)]">{new Date(s.updatedAt).toLocaleString("zh-CN")}</div>
+                    </button>
+                    <button type="button" aria-label={`删除会话 ${s.title}`}
+                      className="rounded-lg p-2 text-[var(--dim)] hover:text-[var(--red)]"
+                      onClick={() => {
+                        void api.deleteSession({ id: s.id }).then(() => {
+                          void queryClient.invalidateQueries({ queryKey: ["sessions"] });
+                          if (s.id === activeSessionId) {
+                            loadedSessionRef.current = null;
+                            setActiveSessionId(null);
+                            setPanel(null);
+                          }
+                        });
+                      }}>
+                      <Trash2 size={16} />
+                    </button>
+                  </div>
+                ))}
+                {sessionsQuery.data?.sessions.length === 0 && <p className="py-6 text-center text-[var(--dim)]">还没有历史会话</p>}
+                <button type="button" className="mt-2 w-full rounded-xl bg-[var(--accent)] py-2.5 font-semibold text-[var(--on-accent)]"
+                  onClick={() => { createSession.mutate(); setPanel(null); }}>
+                  新建会话
+                </button>
+              </div>
+            )}
+
+            {panel === "saveMistake" && (
+              <div className="space-y-4 text-sm">
+                <p className="text-[var(--dim)]">把当前白板「{board?.name}」整块存进错题本，选个科目：</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {SUBJECTS.map((s) => (
+                    <button key={s} type="button" aria-label={`科目 ${s}`}
+                      onClick={() => setMistakeSubject(s)}
+                      className={`rounded-full px-4 py-2 ${mistakeSubject === s ? "bg-[var(--accent)] font-semibold text-[var(--on-accent)]" : "border border-[var(--border)]"}`}>
+                      {s}
+                    </button>
+                  ))}
+                </div>
+                <button type="button" disabled={saveMistake.isPending}
+                  className="w-full rounded-xl bg-[var(--red)] py-3 font-semibold text-white disabled:opacity-50"
+                  onClick={() => saveMistake.mutate()}>
+                  {saveMistake.isPending ? "存入中…" : `存入错题本（${mistakeSubject}）`}
+                </button>
+              </div>
+            )}
+
+            {panel === "mistakes" && (
+              <div className="space-y-3 text-sm">
+                <div className="flex flex-wrap gap-1.5">
+                  {["全部", ...SUBJECTS].map((s) => (
+                    <button key={s} type="button" aria-label={`筛选科目 ${s}`}
+                      onClick={() => setMistakeFilter(s)}
+                      className={`rounded-full px-3 py-1.5 ${mistakeFilter === s ? "bg-[var(--accent)] font-semibold text-[var(--on-accent)]" : "border border-[var(--border)]"}`}>
+                      {s}
+                    </button>
+                  ))}
+                </div>
+                {(mistakesQuery.data?.mistakes ?? [])
+                  .filter((m) => mistakeFilter === "全部" || m.subject === mistakeFilter)
+                  .map((m) => (
+                    <div key={m.id} className="flex items-center gap-2 rounded-xl border border-[var(--border)] px-3 py-2.5">
+                      <span className="shrink-0 rounded-full bg-[var(--red)]/10 px-2 py-0.5 text-xs font-bold text-[var(--red)]">{m.subject}</span>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium">{m.title}</div>
+                        <div className="text-xs text-[var(--dim)]">{new Date(m.createdAt).toLocaleDateString("zh-CN")} 存入</div>
+                      </div>
+                      <button type="button" aria-label={`复习错题 ${m.title}`}
+                        className="shrink-0 rounded-full bg-[var(--accent)] px-3 py-1.5 font-semibold text-[var(--on-accent)]"
+                        onClick={() => void openMistake(m)}>
+                        打开复习
+                      </button>
+                      <button type="button" aria-label={`删除错题 ${m.title}`}
+                        className="shrink-0 rounded-lg p-1.5 text-[var(--dim)] hover:text-[var(--red)]"
+                        onClick={() => void api.deleteMistake({ id: m.id }).then(() => queryClient.invalidateQueries({ queryKey: ["mistakes"] }))}>
+                        <Trash2 size={15} />
+                      </button>
+                    </div>
+                  ))}
+                {mistakesQuery.data && mistakesQuery.data.mistakes.length === 0 && (
+                  <p className="py-6 text-center text-[var(--dim)]">错题本还空着，讲完一道错题点白板工具栏的「存错题」</p>
+                )}
+              </div>
+            )}
+
+            {panel === "transfer" && (
+              <div className="space-y-2.5 text-sm">
+                <button type="button" className="flex w-full items-center gap-2 rounded-xl border border-[var(--border)] px-4 py-3 text-left hover:border-[var(--accent)]"
+                  onClick={() => exportJson(false)}>
+                  <Download size={17} /> 导出当前白板 JSON（{board?.name}）
+                </button>
+                <button type="button" className="flex w-full items-center gap-2 rounded-xl border border-[var(--border)] px-4 py-3 text-left hover:border-[var(--accent)]"
+                  onClick={() => exportJson(true)}>
+                  <Download size={17} /> 导出全部 {boards.length} 块白板 JSON
+                </button>
+                <button type="button" className="flex w-full items-center gap-2 rounded-xl border border-[var(--border)] px-4 py-3 text-left hover:border-[var(--accent)]"
+                  onClick={() => {
+                    if (board) {
+                      void exportBoardPng(visibleElements, board.name)
+                        .then(() => showNotice("PNG 已导出"))
+                        .catch(() => showNotice("PNG 导出失败"));
+                    }
+                  }}>
+                  <CameraIcon size={17} /> 导出当前白板为 PNG 图片
+                </button>
+                <button type="button" className="flex w-full items-center gap-2 rounded-xl border border-[var(--border)] px-4 py-3 text-left hover:border-[var(--accent)]"
+                  onClick={() => importInputRef.current?.click()}>
+                  <Upload size={17} /> 导入 JSON 恢复白板
+                </button>
+                <input
+                  ref={importInputRef} type="file" accept=".json,application/json" className="hidden"
+                  aria-label="选择要导入的白板 JSON"
+                  onChange={(e) => {
+                    const f = e.target.files?.[0];
+                    if (f) void importJson(f);
+                    e.target.value = "";
+                  }}
+                />
+                <p className="pt-1 text-xs text-[var(--dim)]">导入会新建白板，不会覆盖现有的。</p>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

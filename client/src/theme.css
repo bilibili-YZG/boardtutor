@@ -1,0 +1,118 @@
+@import "tailwindcss";
+@import "tailwindcss-safe-area";
+
+@theme {
+  --text-xs: 12px;
+  --text-xs--line-height: 16px;
+  --text-sm: 14px;
+  --text-sm--line-height: 20px;
+  --text-base: 16px;
+  --text-base--line-height: 24px;
+  --text-lg: 18px;
+  --text-lg--line-height: 28px;
+  --text-xl: 20px;
+  --text-xl--line-height: 28px;
+  --text-2xl: 24px;
+  --text-2xl--line-height: 32px;
+  --text-3xl: 30px;
+  --text-3xl--line-height: 36px;
+}
+
+:root {
+  color-scheme: light dark;
+  --bg: #ece9e0;
+  --surface: #fffdf7;
+  --text: #23272e;
+  --dim: #6f7480;
+  --border: #ddd8ca;
+  --accent: #1e3a5f;
+  --on-accent: #ffffff;
+  --board: #f7f5ef;
+  --dot: #d8d2c0;
+  --ink: #1e3a5f;
+  --red: #d64541;
+  --card: #fffef9;
+  --radius: 12px;
+  --space-surface: var(--surface);
+  --space-surface-alt: var(--surface);
+  --space-muted: var(--dim);
+  --space-border: var(--border);
+  --space-accent: var(--accent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #14171c;
+    --surface: #1e2229;
+    --text: #eceae4;
+    --dim: #9aa0ab;
+    --border: #333945;
+    --accent: #7fb0e6;
+    --on-accent: #0d1522;
+    --board: #1a1e25;
+    --dot: #313845;
+    --ink: #a9c8ee;
+    --red: #ff7a72;
+    --card: #232833;
+  }
+}
+
+@layer base {
+  button, [role="button"], select, summary, input:not([type="checkbox"], [type="radio"]) {
+    min-height: 2rem;
+  }
+}
+
+.font-hand {
+  font-family: "STKaiti", "KaiTi", "楷体", serif;
+}
+
+@keyframes el-in {
+  from { opacity: 0; transform: translateY(6px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.board-el-in {
+  animation: el-in 0.35s ease both;
+}
+
+@keyframes pulse-dot {
+  0%, 100% { opacity: 0.25; transform: translateY(0); }
+  50% { opacity: 1; transform: translateY(-2px); }
+}
+.thinking-dot {
+  animation: pulse-dot 1s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .board-el-in, .thinking-dot { animation: none; }
+}
+
+/* Responsive shell: desktop/landscape side-by-side, portrait phone tabbed. */
+.app-shell { display: flex; flex: 1; min-height: 0; }
+.board-pane { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+.chat-pane { width: 400px; flex-shrink: 0; display: flex; flex-direction: column; }
+.mobile-tabs { display: none; }
+@media (max-width: 1100px) { .chat-pane { width: 340px; } }
+@media (orientation: landscape) and (max-height: 520px) { .chat-pane { width: 320px; } }
+@media (max-width: 767px) and (orientation: portrait) {
+  .chat-pane { width: 100%; }
+  .pane-hidden { display: none !important; }
+  .mobile-tabs { display: flex; }
+}
+
+/* ---- visual polish ---- */
+body { -webkit-font-smoothing: antialiased; text-rendering: optimizeLegibility; }
+button { transition: background-color .15s ease, color .15s ease, transform .1s ease; }
+button:active { transform: scale(.97); }
+button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px;
+}
+.chat-pane { box-shadow: -8px 0 24px rgba(30,40,60,.06); }
+.board-card-scroll { scrollbar-width: thin; scrollbar-color: var(--border) transparent; }
+.board-card-scroll::-webkit-scrollbar { width: 6px; height: 6px; }
+.board-card-scroll::-webkit-scrollbar-thumb { background: var(--border); border-radius: 3px; }
+.katex { font-size: 1.06em; }
+.katex-display { margin: .4em 0; padding: .2em 0; overflow-x: auto; overflow-y: hidden; }
+@media (max-width: 767px) and (orientation: portrait) {
+  .chat-pane { box-shadow: none; }
+}

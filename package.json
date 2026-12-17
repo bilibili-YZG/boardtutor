@@ -1,0 +1,35 @@
+{
+  "dependencies": {
+    "@hatch/space-sdk": "file:/opt/hatch/skills/spaces/ts-runtime/dist/space-sdk.tgz",
+    "@tanstack/react-query": "5.100.10",
+    "@types/katex": "file:/home/hatch/workspace/space-deps/aizhu-xue-bai-ban/1ccc05891ba31393e3ae0c07436e7e6ec2c9828c231a39b967c15549fd0de8fc2026bc311f4431cc760370ab137d5df0bdad2fceba6a313252da35cfaf904c11.tgz",
+    "drizzle-orm": "0.45.2",
+    "katex": "file:/home/hatch/workspace/space-deps/aizhu-xue-bai-ban/450ac8f2b94763dd8e2dfdeb868fd3b3c8bf5ef8e082e1233a43b50445dc53737c06a3e94b304dc15fc6d1492bf8ffe5de2bef25413f15afc2c1b4ba1deb0635.tgz",
+    "lucide-react": "file:/home/hatch/workspace/space-deps/aizhu-xue-bai-ban/dbcbef5279ca43f741c22090b70270ed06ae62713bc9dd82ca9e2d4d3269be0957e043296df95c74182b813a17da3ef507762fba02bf347dc119493e13fa7f17.tgz",
+    "react": "19.2.5",
+    "react-dom": "19.2.5",
+    "recharts": "2.15.3",
+    "zod": "4.4.3"
+  },
+  "devDependencies": {
+    "@types/bun": "1.4.2",
+    "@types/react": "19.2.14",
+    "@types/react-dom": "19.2.3",
+    "tailwindcss": "4.1.13",
+    "tailwindcss-safe-area": "1.3.0",
+    "typescript": "5.6.3"
+  },
+  "name": "hatch-ts-space-aizhu-xue-bai-ban",
+  "overrides": {
+    "commander": "file:/home/hatch/workspace/space-deps/aizhu-xue-bai-ban/3a44cbf6e99ff877b60d9914abc7fc27da1fef22fa449288db875521306635f6419ab8bdcd8650aca92e5e22a1c9f3d2bbcb5486754107588a5debef9e54785b.tgz"
+  },
+  "packageManager": "bun@1.3.10",
+  "private": true,
+  "scripts": {
+    "build": "bun run build:server && bun run build:client",
+    "build:client": "bun ./client/build.mjs",
+    "build:server": "cd server && bun build ./src/actions.ts --target=bun --outfile=./dist/actions.js",
+    "typecheck": "bun x tsc --noEmit -p client/tsconfig.json && bun x tsc --noEmit -p server/tsconfig.json"
+  },
+  "type": "module"
+}

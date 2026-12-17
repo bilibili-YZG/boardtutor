@@ -1,0 +1,8 @@
+CREATE TABLE mistakes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  subject TEXT NOT NULL DEFAULT '其他',
+  title TEXT NOT NULL,
+  board_json TEXT NOT NULL,
+  note TEXT NOT NULL DEFAULT '',
+  created_at INTEGER NOT NULL
+);

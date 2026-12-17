@@ -2329,7 +2329,7 @@ aria-pressed={layer === v}
             <div
               ref={boardLayerRef}
               className="absolute top-0 left-0 h-0 w-0"
-              style={{ transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})`, transformOrigin: "0 0", willChange: "transform" }}
+              style={{ transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})`, transformOrigin: "0 0" }}
             >
               {visibleElements.filter((e) => e.type !== "shape" && e.type !== "path").map(renderCard)}
               <svg

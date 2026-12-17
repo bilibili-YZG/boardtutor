@@ -5,7 +5,7 @@ import {
   ClipboardCheck, Crop, Download, Eraser, FileUp, GraduationCap, Hand, History,
   ImagePlus, Layers, Maximize, Mic, MicOff, MousePointer2, Paperclip, PenLine,
   Pencil, Play, Plus, Send, Settings, Sparkles, Square, Trash2, Type, Upload,
-  Volume2, VolumeX, X, ZoomIn, ZoomOut,
+  Volume2, VolumeX, X, ZoomIn, ZoomOut, Minimize, LayoutGrid, MessageSquareText, Smartphone,
 } from "lucide-react";
 import { api } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -31,7 +31,8 @@ type Attachment =
 type Tool = "select" | "pan" | "pen" | "ellipse" | "rect" | "arrow" | "text" | "eraser" | "crop";
 type Layer = "all" | "ai" | "user";
 type Panel = null | "settings" | "mistakes" | "history" | "transfer" | "saveMistake";
-type PortraitLayout = "drawer" | "split" | "floating";
+type PortraitLayout = "drawer" | "split" | "floating" | "columns" | "focus" | "conversation";
+const LAYOUTS: [PortraitLayout,string,string][] = [["drawer","底部抽屉","对话从底部展开，可拖高低"],["split","上下分屏","上白板下对话同时看"],["floating","悬浮小窗","可拖动缩放最小化"],["columns","左右分栏","左白板右对话"],["focus","沉浸白板","只留悬浮输入框"],["conversation","对话全屏","专注阅读提问"]];
 const DEFAULT_CAMERA: Camera = { x: 24, y: 24, zoom: 1.15 };
 const MIN_ZOOM = 0.12, MAX_ZOOM = 3, READ_MIN_ZOOM = 0.85, READ_MAX_ZOOM = 1.35;
 
@@ -111,12 +112,22 @@ export function App() {
   const queryClient = useQueryClient();
   const [settings, setSettings] = useState<Settings>(loadSettings);
   const [tab, setTab] = useState<"board" | "chat">("board");
-  const [portraitLayout, setPortraitLayout] = useState<PortraitLayout>(()=>{try{const v=localStorage.getItem("aizhu-layout");return v==="split"||v==="floating"?v:"drawer";}catch{return "drawer";}});
-  const [chatRatio, setChatRatio] = useState(0.42);
+  const [portraitLayout, setPortraitLayout] = useState<PortraitLayout>(()=>{try{const v=localStorage.getItem("aizhu-layout");return LAYOUTS.some(l=>l[0]===v)?(v as PortraitLayout):(window.innerWidth>=1100?"columns":"drawer");}catch{return "drawer";}});
+  const [chatRatio, setChatRatio] = useState(()=>{try{return Number(localStorage.getItem("aizhu-chat-ratio"))||0.42;}catch{return 0.42;}});
   const [chatOpen, setChatOpen] = useState(true);
   const [layoutMenu, setLayoutMenu] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [installPrompt, setInstallPrompt] = useState<any>(null);
+  const [floatRect, setFloatRect] = useState(()=>{try{return JSON.parse(localStorage.getItem("aizhu-float")||"null")||{x:24,y:90,w:340,h:440};}catch{return{x:24,y:90,w:340,h:440};}});
+  const [floatMin, setFloatMin] = useState(false);
   useEffect(()=>{try{localStorage.setItem("aizhu-layout",portraitLayout);}catch{}},[portraitLayout]);
-  const openChat=useCallback(()=>{setChatOpen(true);setTab("chat");},[]);
+  useEffect(()=>{try{localStorage.setItem("aizhu-chat-ratio",String(chatRatio));localStorage.setItem("aizhu-float",JSON.stringify(floatRect));}catch{}},[chatRatio,floatRect]);
+  useEffect(()=>{const f=()=>setIsFullscreen(!!document.fullscreenElement);document.addEventListener("fullscreenchange",f);const b=(e:any)=>{e.preventDefault();setInstallPrompt(e);};window.addEventListener("beforeinstallprompt",b);return()=>{document.removeEventListener("fullscreenchange",f);window.removeEventListener("beforeinstallprompt",b);};},[]);
+  const toggleFullscreen=useCallback(async()=>{try{if(document.fullscreenElement){await document.exitFullscreen();}else{await document.documentElement.requestFullscreen();try{await (screen.orientation as any)?.lock?.("landscape");}catch{}}}catch{}},[]);
+  const openChat=useCallback(()=>{setChatOpen(true);setFloatMin(false);setTab("chat");},[]);
+  const effectiveLayout = portraitLayout;
+  const visibleChat = chatOpen && !(portraitLayout==="floating" && floatMin);
+  const dragFloat=(mode:"move"|"resize")=>(e:React.PointerEvent)=>{e.preventDefault();const x0=e.clientX,y0=e.clientY,r0={...floatRect};const mv=(ev:PointerEvent)=>{if(mode==="move")setFloatRect({x:Math.max(0,Math.min(innerWidth-80,r0.x+ev.clientX-x0)),y:Math.max(0,Math.min(innerHeight-80,r0.y+ev.clientY-y0)),w:r0.w,h:r0.h});else setFloatRect({x:r0.x,y:r0.y,w:Math.max(260,Math.min(innerWidth-r0.x,r0.w+ev.clientX-x0)),h:Math.max(300,Math.min(innerHeight-r0.y,r0.h+ev.clientY-y0))});};const up=()=>{removeEventListener("pointermove",mv);removeEventListener("pointerup",up);};addEventListener("pointermove",mv);addEventListener("pointerup",up);};
   const [panel, setPanel] = useState<Panel>(null);
   const [notice, setNotice] = useState("");
 
@@ -1231,7 +1242,7 @@ showNotice("截图失败");
       aria-label={label}
       title={label}
       onClick={() => setTool(t)}
-      className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-lg transition ${
+      className={`ui-tool ${
         tool === t
           ? "bg-[var(--accent)] text-[var(--on-accent)] shadow"
           : "text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
@@ -1249,18 +1260,18 @@ showNotice("截图失败");
   ];
 
   return (
-    <div className="flex h-dvh flex-col bg-[var(--bg)] text-[var(--text)]">
-      <div className="app-shell" data-layout={portraitLayout} style={{ "--chat-size": `${Math.round(chatRatio*100)}%` } as React.CSSProperties}>
+    <div className="app-root">
+      <div className="app-shell" data-layout={portraitLayout} style={{ "--chat-size": `${Math.round(chatRatio*100)}%`, "--float-x": `${floatRect.x}px`, "--float-y": `${floatRect.y}px`, "--float-w": `${floatRect.w}px`, "--float-h": `${floatRect.h}px` } as React.CSSProperties}>
         {/* ---------- board pane ---------- */}
         <section className="board-pane" aria-label="白板">
-          <div className="pt-safe shrink-0 border-b border-[var(--border)] bg-[var(--surface)]">
+          <div className="board-header">
             {/* board tabs */}
-            <div className="flex items-center gap-1.5 overflow-x-auto px-2.5 pt-2">
-              <Layers size={15} className="shrink-0 text-[var(--dim)]" />
+            <div className="board-sheets">
+              <Layers size={15} className="ml-1 mr-1 shrink-0 text-[var(--dim)]" />
               {boards.map((b) => (
                 <div
                   key={b.id}
-                  className={`group flex shrink-0 items-center gap-1 rounded-t-lg px-2.5 py-1.5 text-sm ${
+                  className={`sheet-tab group ${
                     b.id === board?.id
                       ? "bg-[var(--board)] font-semibold shadow-[inset_0_0_0_1px_var(--border)]"
                       : "text-[var(--dim)] hover:bg-black/5 dark:hover:bg-white/10"
@@ -1271,7 +1282,7 @@ showNotice("截图失败");
                     aria-label={`切换到白板 ${b.name}`}
                     onClick={() => { setActiveBoardId(b.id); setSelectedId(null); }}
                     onDoubleClick={() => setRenamingBoard(b.name)}
-                    className="max-w-36 truncate"
+                    className="sheet-name"
                   >
                     {b.name}
                   </button>
@@ -1279,7 +1290,7 @@ showNotice("截图失败");
                     <>
                       <button
                         type="button" aria-label="重命名白板" title="重命名"
-                        className="rounded p-0.5 text-[var(--dim)] hover:text-[var(--text)]"
+                        className="ui-icon"
                         onClick={() => setRenamingBoard(b.name)}
                       >
                         <Pencil size={13} />
@@ -1287,7 +1298,7 @@ showNotice("截图失败");
                       {boards.length > 1 && (
                         <button
                           type="button" aria-label="删除这块白板" title="删除这块白板"
-                          className="rounded p-0.5 text-[var(--dim)] hover:text-[var(--red)]"
+                          className="ui-icon ui-danger"
                           onClick={() => void removeBoard(b.id)}
                         >
                           <X size={13} />
@@ -1300,13 +1311,13 @@ showNotice("截图失败");
               <button
                 type="button" aria-label="新建白板" title="新建白板"
                 onClick={() => void addBoard()}
-                className="flex shrink-0 items-center gap-0.5 rounded-lg px-2 py-1.5 text-sm text-[var(--accent)] hover:bg-black/5 dark:hover:bg-white/10"
+                className="sheet-add"
               >
                 <Plus size={15} /> 新白板
               </button>
               {renamingBoard !== null && board && (
                 <form
-                  className="flex shrink-0 items-center gap-1"
+                  className="flex shrink-0 items-center gap-2"
                   onSubmit={(e) => {
                     e.preventDefault();
                     const name = renamingBoard.trim().slice(0, 60);
@@ -1320,16 +1331,16 @@ showNotice("截图失败");
                   <input
                     aria-label="白板新名字" autoFocus value={renamingBoard}
                     onChange={(e) => setRenamingBoard(e.target.value)}
-                    className="w-32 rounded-md border border-[var(--border)] bg-[var(--surface)] px-2 py-1 text-sm outline-none"
+                    className="ui-input w-36"
                   />
-                  <button type="submit" aria-label="确认改名" className="rounded-md bg-[var(--accent)] px-2 py-1 text-sm text-[var(--on-accent)]">
+                  <button type="submit" aria-label="确认改名" className="ui-action ui-primary">
                     <Check size={14} />
                   </button>
                 </form>
               )}
             </div>
             {/* toolbar */}
-            <div className="board-toolbar flex items-center gap-1 px-2.5 py-1.5">
+            <div className="board-toolbar">
               {toolBtn("select", "选择/拖动元素", MousePointer2)}
               {toolBtn("pan", "拖动画布", Hand)}
               {toolBtn("pen", "画笔批注", PenLine)}
@@ -1339,33 +1350,34 @@ showNotice("截图失败");
               {toolBtn("text", "写批注文字", Type)}
               {toolBtn("crop", "框选截图问 AI", Crop)}
               {toolBtn("eraser", "橡皮（点元素删除）", Eraser)}
-              <span className="mx-1 h-6 w-px shrink-0 bg-[var(--border)]" />
+              <span className="ui-separator" />
               {COLORS.map((c) => (
                 <button
                   key={c} type="button" aria-label={`批注颜色 ${c}`} title="批注颜色"
                   onClick={() => setPenColor(c)}
-                  className={`h-7 w-7 shrink-0 rounded-full border-2 transition ${penColor === c ? "scale-110 border-[var(--text)]" : "border-white shadow"}`}
+                  className={`pen-swatch ${penColor === c ? "is-selected" : ""}`}
                   style={{ background: c, minHeight: 28 }}
                 />
               ))}
               <span className="mx-1 h-6 w-px shrink-0 bg-[var(--border)]" />
-              <div className="flex shrink-0 overflow-hidden rounded-lg border border-[var(--border)] text-xs" role="group" aria-label="图层显示">
+              <div className="tool-group" role="group" aria-label="图层显示">
                 {([["all", "全部"], ["ai", "只看AI"], ["user", "只看我的"]] as [Layer, string][]).map(([v, label]) => (
                   <button
                     key={v} type="button" aria-label={`图层：${label}`}
                     onClick={() => setLayer(v)}
-                    className={`px-2 py-1.5 ${layer === v ? "bg-[var(--accent)] font-semibold text-[var(--on-accent)]" : "text-[var(--dim)]"}`}
+                    className={layer === v ? "bg-[var(--surface)] font-semibold text-[var(--accent)] shadow-sm" : "text-[var(--dim)]"}
+aria-pressed={layer === v}
                   >
                     {label}
                   </button>
                 ))}
               </div>
               <span className="mx-1 h-6 w-px shrink-0 bg-[var(--border)]" />
-              <button type="button" aria-label="缩小" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 dark:hover:bg-white/10"
+              <button type="button" aria-label="缩小" className="ui-icon"
                 onClick={() => { const w=boardWrapRef.current; const sx=(w?.clientWidth??800)/2, sy=(w?.clientHeight??600)/2, nz=Math.max(MIN_ZOOM,camera.zoom/1.25), r=nz/camera.zoom; setCamera({zoom:nz,x:sx-(sx-camera.x)*r,y:sy-(sy-camera.y)*r}); }}>
                 <ZoomOut size={17} />
               </button>
-              <button type="button" aria-label="恢复100%阅读比例" title="恢复100%" className="w-11 shrink-0 text-center text-xs text-[var(--dim)]" onClick={()=>{const w=boardWrapRef.current;const sx=(w?.clientWidth??800)/2,sy=(w?.clientHeight??600)/2,r=1/camera.zoom;setCamera({zoom:1,x:sx-(sx-camera.x)*r,y:sy-(sy-camera.y)*r});}}>{Math.round(camera.zoom * 100)}%</button>
+              <button type="button" aria-label="恢复100%阅读比例" title="恢复100%" className="zoom-value" onClick={()=>{const w=boardWrapRef.current;const sx=(w?.clientWidth??800)/2,sy=(w?.clientHeight??600)/2,r=1/camera.zoom;setCamera({zoom:1,x:sx-(sx-camera.x)*r,y:sy-(sy-camera.y)*r});}}>{Math.round(camera.zoom * 100)}%</button>
               <button type="button" aria-label="放大" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 dark:hover:bg-white/10"
                 onClick={() => { const w=boardWrapRef.current; const sx=(w?.clientWidth??800)/2, sy=(w?.clientHeight??600)/2, nz=Math.min(MAX_ZOOM,camera.zoom*1.25), r=nz/camera.zoom; setCamera({zoom:nz,x:sx-(sx-camera.x)*r,y:sy-(sy-camera.y)*r}); }}>
                 <ZoomIn size={17} />
@@ -1385,7 +1397,7 @@ showNotice("截图失败");
               </button>
               <span className="mx-1 h-6 w-px shrink-0 bg-[var(--border)]" />
               <button type="button" aria-label="往白板贴图片或文档" title="往白板贴图片/文档"
-                className="flex h-9 shrink-0 items-center gap-1 rounded-lg px-2 text-sm text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+                className="ui-action"
                 onClick={() => boardFileRef.current?.click()}>
                 <ImagePlus size={17} /><span className="hidden lg:inline">贴图/文档</span>
               </button>
@@ -1395,7 +1407,7 @@ showNotice("截图失败");
                 onChange={(e) => { if (e.target.files) void placeFilesOnBoard(e.target.files); e.target.value = ""; }}
               />
               <button type="button" aria-label="截图整块白板发给 AI" title="截图整板问 AI"
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+                className="ui-icon"
                 onClick={() => void screenshotWholeBoard()}>
                 <CameraIcon size={17} />
               </button>
@@ -1412,7 +1424,7 @@ showNotice("截图失败");
               <button
                 type="button" aria-label={confirmClear ? "确认清空白板" : "清空白板"}
                 title="清空白板"
-                className={`flex h-9 shrink-0 items-center gap-1 rounded-lg px-2 text-sm ${confirmClear ? "bg-[var(--red)] font-semibold text-white" : "text-[var(--dim)] hover:bg-black/5 hover:text-[var(--red)] dark:hover:bg-white/10"}`}
+                className={`ui-action ${confirmClear ? "!bg-[var(--red)] font-semibold !text-white" : "ui-danger"}`}
                 onClick={() => {
                   if (confirmClear) {
                     setElements(() => []);
@@ -1433,7 +1445,7 @@ showNotice("截图失败");
             ref={boardWrapRef}
             role="application"
             aria-label="无限白板，可拖动缩放批注"
-            className="relative min-h-0 flex-1 overflow-hidden"
+            className="board-viewport"
             style={{
               backgroundColor: "var(--board)",
               backgroundImage: "radial-gradient(circle, var(--dot) 1.3px, transparent 1.3px)",
@@ -1472,18 +1484,18 @@ showNotice("截图失败");
             </div>
 
             {elements.length === 0 && (
-              <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-3 p-6 text-center">
-                <GraduationCap size={40} className="text-[var(--dim)]" />
-                <p className="font-hand text-xl font-bold">白板空着呢</p>
-                <p className="max-w-sm text-sm text-[var(--dim)]">
+              <div className="board-empty">
+                <GraduationCap size={38} strokeWidth={1.6} />
+                <p className="empty-title">从这里开始学习</p>
+                <p className="empty-description">
                   在右边问 AI 一道题、拍张错题发过去，它会在这块白板上板书、画图、红笔批注。
                   你也能用画笔圈住没看懂的地方问它。
                 </p>
-                <div className="pointer-events-auto flex max-w-md flex-wrap justify-center gap-2">
+                <div className="empty-suggestions">
                   {examples.map((ex) => (
                     <button
                       key={ex} type="button"
-                      className="rounded-full border border-[var(--border)] bg-[var(--surface)] px-3 py-1.5 text-sm shadow-sm hover:border-[var(--accent)]"
+                      className="empty-suggestion"
                       onClick={() => { openChat(); void sendMessage(ex, { keepInput: true }); }}
                     >
                       {ex}
@@ -1494,16 +1506,16 @@ showNotice("截图失败");
             )}
 
             {selected && (
-              <div onPointerDown={(e)=>e.stopPropagation()} className="absolute bottom-3 left-1/2 z-[3] flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-[var(--border)] bg-[var(--surface)] px-2 py-1.5 shadow-lg">
-                <span className="pl-1 text-xs text-[var(--dim)]">
+              <div onPointerDown={(e)=>e.stopPropagation()} className="selection-bar">
+                <span className="pl-2 text-xs font-medium text-[var(--dim)]">
                   {selected.author === "user" ? "我" : "AI"}的{selected.type === "shape" || selected.type === "path" ? "批注" : "内容"}
                 </span>
                 <button type="button" onClick={askAboutSelected}
-                  className="flex items-center gap-1 rounded-full bg-[var(--red)] px-3 py-1.5 text-sm font-semibold text-white">
+                  className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-xl bg-[var(--red)] px-3 text-sm font-medium text-white">
                   <Sparkles size={14} /> 问 AI 这里
                 </button>
                 <button type="button" aria-label="删除选中元素"
-                  className="flex h-8 w-8 items-center justify-center rounded-full text-[var(--dim)] hover:bg-black/5 hover:text-[var(--red)]"
+                  className="ui-icon ui-danger"
                   onClick={() => { setElements((els) => els.filter((x) => x.id !== selected.id)); setSelectedId(null); }}>
                   <Trash2 size={15} />
                 </button>
@@ -1514,19 +1526,21 @@ showNotice("截图失败");
 
         {/* ---------- chat pane ---------- */}
         <section
-          className={`chat-pane border-l border-[var(--border)] bg-[var(--surface)] ${chatOpen?"":"chat-closed"}`}
+          className={`chat-pane ${visibleChat ? "" : "chat-closed"}`}
+data-layout={effectiveLayout}
           aria-label="AI 对话区"
         >
+          <div className="float-bar"><div className="float-drag" onPointerDown={dragFloat("move")}><MessageSquareText size={16}/> AI 对话小窗（拖动移动）</div><button type="button" aria-label="最小化小窗" className="ui-icon" onClick={()=>setFloatMin(true)}><Minimize size={17}/></button><div className="float-resize" aria-label="拖动缩放小窗" onPointerDown={dragFloat("resize")}>↘</div></div>
           <div className="chat-grip" role="button" aria-label="拖动调整对话高度" onPointerDown={(e)=>{const y0=e.clientY,r0=chatRatio;const mv=(ev:PointerEvent)=>setChatRatio(Math.min(.75,Math.max(.22,r0+(y0-ev.clientY)/window.innerHeight)));const up=()=>{window.removeEventListener("pointermove",mv);window.removeEventListener("pointerup",up);setChatRatio((r)=>[0.28,0.42,0.65].reduce((a,b)=>Math.abs(b-r)<Math.abs(a-r)?b:a));};window.addEventListener("pointermove",mv);window.addEventListener("pointerup",up);}} />
-          <div className="pt-safe flex shrink-0 items-center gap-1 border-b border-[var(--border)] px-3 py-2">
+          <div className="chat-header">
             <button type="button" aria-label="历史会话" title="历史会话"
-              className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+              className="ui-icon"
               onClick={() => setPanel("history")}>
               <History size={18} />
             </button>
-            <div className="min-w-0 flex-1">
-              <div className="truncate text-sm font-semibold">{sessionTitle}</div>
-              <div className="truncate text-xs text-[var(--dim)]">
+            <div className="chat-heading">
+              <div className="chat-title">{sessionTitle}</div>
+              <div className="chat-subtitle">
                 {settings.mode === "custom" ? `自定义 API · ${settings.model || "未填模型"}` : "内置模型"} · 白板「{board?.name ?? ""}」
               </div>
             </div>
@@ -1539,7 +1553,8 @@ showNotice("截图失败");
               type="button"
               aria-label={settings.autoSpeak ? "关闭 AI 自动朗读" : "开启 AI 自动朗读"}
               title={settings.autoSpeak ? "自动朗读：开" : "自动朗读：关"}
-              className={`flex h-9 w-9 items-center justify-center rounded-lg ${settings.autoSpeak ? "bg-[var(--accent)] text-[var(--on-accent)]" : "text-[var(--dim)] hover:bg-black/5 dark:hover:bg-white/10"}`}
+              className="ui-icon"
+aria-pressed={settings.autoSpeak}
               onClick={() => {
                 const next = !settings.autoSpeak;
                 setSettings((s) => ({ ...s, autoSpeak: next }));
@@ -1550,7 +1565,7 @@ showNotice("截图失败");
             </button>
             {speaking && (
               <button type="button" aria-label="停止朗读" title="停止朗读"
-                className="flex h-9 w-9 items-center justify-center rounded-lg bg-[var(--red)] text-white"
+                className="ui-icon is-danger"
                 onClick={stopSpeak}>
                 <CircleStop size={18} />
               </button>
@@ -1567,40 +1582,41 @@ showNotice("截图失败");
             </button>
           </div>
 
-          <div ref={chatScrollRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 py-3">
+          <div ref={chatScrollRef} className="chat-scroll">
             {messages.length === 0 && (
-              <div className="pt-6 text-center text-sm text-[var(--dim)]">
-                <p className="font-hand text-lg font-bold text-[var(--text)]">问我一道题吧</p>
-                <p className="mx-auto mt-1 max-w-xs">
+              <div className="chat-empty">
+                <p className="chat-empty-title">今天想学什么？</p>
+                <p className="mx-auto max-w-[280px] text-sm leading-6">
                   打字、语音、拍错题图片都行。讲解会写到左边白板上，你圈哪我讲哪。
                 </p>
               </div>
             )}
             {messages.map((m) => (
-              <div key={m.id} className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}>
+              <div key={m.id} className={`flex min-w-0 ${m.role === "user" ? "justify-end" : "justify-start"}`}>
                 <div
-                  className={`max-w-[88%] rounded-2xl px-3.5 py-2.5 text-[15px] leading-relaxed shadow-sm ${
+                  data-role={m.role === "user" ? "user" : "assistant"}
+className={`message-bubble ${
                     m.role === "user"
                       ? "rounded-br-md bg-[var(--accent)] text-[var(--on-accent)]"
                       : "rounded-bl-md border border-[var(--border)] bg-[var(--card)]"
                   }`}
                 >
                   {m.imageUrls.length > 0 && (
-                    <div className="mb-2 flex flex-wrap gap-1.5">
+                    <div className="composer-actions">
                       {m.imageUrls.map((url, i) => (
-                        <img key={i} src={url} alt="发送的图片" className="max-h-40 rounded-lg object-contain" />
+                        <img key={i} src={url} alt="发送的图片" className="max-h-52 max-w-full rounded-xl border border-[var(--border)] object-contain" />
                       ))}
                     </div>
                   )}
                   {m.role === "assistant" ? (
                     <Markdown text={m.content} />
                   ) : (
-                    <div className="whitespace-pre-wrap">{m.content}</div>
+                    <div className="whitespace-pre-wrap break-words">{m.content}</div>
                   )}
                   {m.role === "assistant" && (
                     <button
                       type="button" aria-label="朗读这条回复"
-                      className="mt-1.5 flex items-center gap-1 rounded-full px-2 py-0.5 text-xs text-[var(--dim)] hover:bg-black/5 hover:text-[var(--accent)] dark:hover:bg-white/10"
+                      className="message-action"
                       onClick={() => speak(m.content)}>
                       <Play size={12} /> 朗读
                     </button>
@@ -1610,7 +1626,7 @@ showNotice("截图失败");
             ))}
             {thinking && (
               <div className="flex justify-start">
-                <div className="flex items-center gap-1.5 rounded-2xl rounded-bl-md border border-[var(--border)] bg-[var(--card)] px-3.5 py-3 text-sm text-[var(--dim)]">
+                <div className="thinking-status">
                   老师在白板上写
                   {[0, 1, 2].map((i) => (
                     <span key={i} className="thinking-dot inline-block h-1.5 w-1.5 rounded-full bg-[var(--accent)]" style={{ animationDelay: `${i * 0.18}s` }} />
@@ -1620,21 +1636,21 @@ showNotice("截图失败");
             )}
           </div>
 
-          <div className="shrink-0 border-t border-[var(--border)] px-3 pt-2 pb-2">
+          <div className="chat-composer">
             <div className="mb-2 flex flex-wrap gap-1.5">
               {!quizAnswering ? (
                 <button type="button" onClick={startQuiz} disabled={thinking}
-                  className="flex items-center gap-1 rounded-full border border-[var(--border)] px-3 py-1.5 text-sm hover:border-[var(--accent)] disabled:opacity-50">
+                  className="composer-chip">
                   <GraduationCap size={15} /> 出同类题
                 </button>
               ) : (
                 <button type="button" onClick={() => void submitQuiz()} disabled={thinking}
-                  className="flex items-center gap-1 rounded-full bg-[var(--red)] px-3 py-1.5 text-sm font-semibold text-white disabled:opacity-50">
+                  className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-xl bg-[var(--red)] px-3 text-sm font-medium whitespace-nowrap text-white disabled:opacity-50">
                   <ClipboardCheck size={15} /> 交卷批改（在白板上作答）
                 </button>
               )}
               <button type="button" disabled={thinking}
-                className="rounded-full border border-[var(--border)] px-3 py-1.5 text-sm hover:border-[var(--accent)] disabled:opacity-50"
+                className="composer-chip"
                 onClick={() => void sendMessage("把刚才讲的整理成思维导图放到白板上", { keepInput: true })}>
                 整理思维导图
               </button>
@@ -1646,31 +1662,31 @@ showNotice("截图失败");
             </div>
 
             {focusEl && (
-              <div className="mb-2 flex items-center gap-2 rounded-lg bg-[var(--red)]/10 px-2.5 py-1.5 text-sm text-[var(--red)]">
+              <div className="mb-2 flex min-h-10 items-center gap-2 rounded-xl bg-[var(--red)]/10 pr-1 pl-3 text-sm text-[var(--red)]">
                 <Circle size={14} />
                 <span className="min-w-0 flex-1 truncate">
                   已圈选白板一处{focusEl.label ? `：「${focusEl.label}」` : focusEl.title ? `：《${focusEl.title}》` : ""}，发送时会指给 AI 看
                 </span>
-                <button type="button" aria-label="取消圈选" onClick={() => setFocusEl(null)} className="rounded p-0.5">
+                <button type="button" aria-label="取消圈选" onClick={() => setFocusEl(null)} className="ui-icon ui-danger">
                   <X size={14} />
                 </button>
               </div>
             )}
             {attachments.length > 0 && (
-              <div className="mb-2 flex flex-wrap gap-2">
+              <div className="mb-3 flex flex-wrap gap-3 pt-2">
                 {attachments.map((a, i) => (
                   <div key={i} className="relative">
                     {a.kind === "image" ? (
-                      <img src={a.previewUrl} alt={a.name} className="h-16 w-16 rounded-lg border border-[var(--border)] object-cover" />
+                      <img src={a.previewUrl} alt={a.name} className="h-[72px] w-[72px] rounded-xl border border-[var(--border)] object-cover" />
                     ) : (
-                      <div className="flex h-16 w-16 flex-col items-center justify-center gap-1 rounded-lg border border-[var(--border)] bg-[var(--card)] px-1 text-center">
+                      <div className="flex h-[72px] w-[72px] flex-col items-center justify-center gap-1.5 rounded-xl border border-[var(--border)] bg-[var(--surface-alt)] px-1.5 text-center">
                         <FileUp size={18} className="text-[var(--dim)]" />
-                        <span className="w-full truncate text-[10px]">{a.name}</span>
+                        <span className="w-full truncate text-[11px] text-[var(--dim)]">{a.name}</span>
                       </div>
                     )}
                     <button
                       type="button" aria-label={`移除附件 ${a.name}`}
-                      className="absolute -top-1.5 -right-1.5 flex h-5 w-5 items-center justify-center rounded-full bg-[var(--text)] text-[var(--surface)]"
+                      className="attachment-remove"
                       onClick={() => setAttachments((prev) => prev.filter((_, j) => j !== i))}>
                       <X size={12} />
                     </button>
@@ -1679,9 +1695,9 @@ showNotice("截图失败");
               </div>
             )}
 
-            <div className="flex items-end gap-1.5">
+            <div className="composer-box">
               <button type="button" aria-label="上传图片或文档" title="上传图片/文档"
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+                className="ui-icon"
                 onClick={() => attachInputRef.current?.click()}>
                 <Paperclip size={19} />
               </button>
@@ -1702,18 +1718,18 @@ showNotice("截图失败");
                 }}
                 placeholder="问一道题，或说说哪一步没懂…"
                 rows={2}
-                className="min-h-10 flex-1 resize-none rounded-2xl border border-[var(--border)] bg-[var(--card)] px-3.5 py-2.5 text-[15px] outline-none focus:border-[var(--accent)]"
+                className="composer-input"
               />
               <button
                 type="button" aria-label={listening ? "停止语音输入" : "语音输入"} title="语音输入"
-                className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-full ${listening ? "animate-pulse bg-[var(--red)] text-white" : "text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"}`}
+                className={`ui-icon ${listening ? "is-danger animate-pulse" : ""}`}
                 onClick={toggleListening}>
                 {listening ? <MicOff size={19} /> : <Mic size={19} />}
               </button>
               <button
                 type="button" aria-label="发送" title="发送"
                 disabled={thinking || (!input.trim() && !attachments.length)}
-                className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-[var(--accent)] text-[var(--on-accent)] shadow disabled:opacity-40"
+                className="composer-send"
                 onClick={() => void sendMessage(input)}>
                 <Send size={18} />
               </button>
@@ -1722,30 +1738,32 @@ showNotice("截图失败");
         </section>
       </div>
 
+      {portraitLayout==="floating"&&floatMin&&<button type="button" aria-label="打开对话小窗" className="float-bubble" style={{left:floatRect.x,top:floatRect.y,display:"grid",position:"fixed"}} onClick={()=>setFloatMin(false)}><MessageSquareText size={24}/>{thinking&&<span className="activity-dot"/>}</button>}
       {/* mobile portrait tabs */}
-      <nav className="mobile-tabs pb-safe relative shrink-0 border-t border-[var(--border)] bg-[var(--surface)]" aria-label="白板与对话排版">
-        <button type="button" className="flex-1 py-3 text-[15px] font-semibold" onClick={()=>{setChatOpen(false);setTab("board");}}>白板</button>
-        <button type="button" className="flex-1 py-3 text-[15px] font-semibold text-[var(--accent)]" onClick={openChat}>对话{thinking&&<span className="ml-1 inline-block h-2 w-2 rounded-full bg-[var(--red)]" />}</button>
-        <button type="button" className="flex-1 py-3 text-[15px]" aria-expanded={layoutMenu} onClick={()=>setLayoutMenu(!layoutMenu)}>排版⌃</button>
-        {layoutMenu&&<div className="absolute right-2 bottom-full z-30 mb-2 w-56 rounded-2xl border border-[var(--border)] bg-[var(--surface)] p-2 shadow-xl">
-          {([["drawer","底部抽屉","白板在上，对话可拖高低"],["split","上下分屏","上白板下对话"],["floating","悬浮小窗","白板全屏，对话小窗"]] as [PortraitLayout,string,string][]).map(([v,label,desc])=>(
-            <button key={v} type="button" className={`block w-full rounded-xl px-3 py-2 text-left ${portraitLayout===v?"bg-[var(--accent-soft)] text-[var(--accent)]":""}`} onClick={()=>{setPortraitLayout(v);setLayoutMenu(false);openChat();}}>
-              <span className="block font-semibold">{label}</span><span className="block text-xs text-[var(--dim)]">{desc}</span>
+      <nav className="mobile-tabs" aria-label="白板与对话排版"><div className="dock-inner">
+        <button type="button" className="dock-button" data-active={tab==="board"&&!chatOpen} onClick={()=>{setChatOpen(false);setTab("board");}}>白板</button>
+        <button type="button" className="dock-button dock-chat" data-active={chatOpen} onClick={openChat}>对话{thinking&&<span className="activity-dot"/>}</button>
+        <button type="button" className="dock-button dock-layout" aria-expanded={layoutMenu} onClick={()=>setLayoutMenu(!layoutMenu)}><LayoutGrid size={17}/>排版·{LAYOUTS.find(l=>l[0]===portraitLayout)?.[1]}⌃</button>
+        <button type="button" className="dock-button dock-utility" aria-label={isFullscreen?"退出全屏":"全屏"} title={isFullscreen?"退出全屏":"全屏"} onClick={()=>void toggleFullscreen()}>{isFullscreen?<Minimize size={18}/>:<Maximize size={18}/>}</button>
+        {layoutMenu&&<div className="layout-popover"><div className="layout-popover-header">选择排版</div><div className="layout-list">
+          {LAYOUTS.map(([v,label,desc])=>(
+            <button key={v} type="button" className="layout-option" data-active={portraitLayout===v} onClick={()=>{setPortraitLayout(v);setLayoutMenu(false);openChat();}}>
+              <span className="layout-option-text"><span className="layout-label">{label}</span><span className="layout-description">{desc}</span></span>{portraitLayout===v&&<Check size={17}/>}
             </button>))}
-        </div>}
-      </nav>
+        </div></div>}
+      </div></nav>
 
       {notice && (
-        <div role="status" className="fixed bottom-20 left-1/2 z-50 -translate-x-1/2 rounded-full bg-[var(--text)] px-4 py-2 text-sm text-[var(--surface)] shadow-lg">
+        <div role="status" className="app-notice">
           {notice}
         </div>
       )}
 
       {panel && (
-        <div className="fixed inset-0 z-40 flex items-end justify-center bg-black/40 sm:items-center" role="dialog" aria-modal="true">
-          <div className="max-h-[88dvh] w-full max-w-lg overflow-y-auto rounded-t-3xl bg-[var(--surface)] p-5 shadow-2xl sm:rounded-3xl">
-            <div className="mb-4 flex items-center justify-between">
-              <h2 className="font-hand text-xl font-bold">
+        <div className="dialog-backdrop" role="dialog" aria-modal="true">
+          <div className="settings-dialog">
+            <div className="settings-heading">
+              <h2 className="settings-title">
                 {panel === "settings" && "设置"}
                 {panel === "history" && "历史会话"}
                 {panel === "mistakes" && "错题本"}
@@ -1753,13 +1771,13 @@ showNotice("截图失败");
                 {panel === "saveMistake" && "存入错题本"}
               </h2>
               <button type="button" aria-label="关闭面板" onClick={() => setPanel(null)}
-                className="flex h-9 w-9 items-center justify-center rounded-full text-[var(--dim)] hover:bg-black/5 dark:hover:bg-white/10">
+                className="ui-icon">
                 <X size={19} />
               </button>
             </div>
 
             {panel === "settings" && (
-              <div className="space-y-4 text-sm">
+              <div className="space-y-5 text-sm leading-6">
                 <div>
                   <div className="mb-2 font-semibold">AI 来源</div>
                   <div className="flex overflow-hidden rounded-xl border border-[var(--border)]">
@@ -1835,6 +1853,12 @@ showNotice("截图失败");
                     onClick={() => speak("你好，我是你的助学老师，把不会的题发给我吧")}>
                     试听一句
                   </button>
+                </div>
+                <div className="settings-install">
+                  <div className="settings-install-icon"><Smartphone size={20}/></div>
+                  <div className="min-w-0 flex-1"><div className="font-semibold">下载 App / 安装到桌面</div>
+                  <div className="text-[var(--dim)]">{installPrompt?"装成 App，打开更快，也能离线看白板":"iPhone/iPad：Safari 分享 → 添加到主屏幕；安卓：浏览器菜单 → 安装应用"}</div></div>
+                  {installPrompt&&<button type="button" className="ui-primary" onClick={async()=>{await installPrompt.prompt();setInstallPrompt(null);}}>安装</button>}
                 </div>
               </div>
             )}

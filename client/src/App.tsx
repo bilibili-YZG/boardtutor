@@ -5,7 +5,7 @@ import {
   ClipboardCheck, Crop, Download, Eraser, FileUp, GraduationCap, Hand, History,
   ImagePlus, Layers, Maximize, Mic, MicOff, MousePointer2, Paperclip, PenLine,
   Pencil, Play, Plus, Send, Settings, Sparkles, Square, Trash2, Type, Upload,
-  Volume2, VolumeX, X, ZoomIn, ZoomOut, Minimize, LayoutGrid, MessageSquareText, Smartphone,
+  Volume2, VolumeX, X, ZoomIn, ZoomOut, Minimize, LayoutGrid, MessageSquareText, Smartphone, ChevronRight, MousePointerClick,
 } from "lucide-react";
 import { api } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -92,6 +92,15 @@ async function processImageFile(file: File): Promise<{ dataBase64: string; mimeT
   } finally { bitmap.close(); }
 }
 
+// AI-generated interactive HTML runs sandboxed with no network: CSP blocks
+// fetch/beacon/external images so a component can only compute locally.
+function wrapInteractiveHtml(content: string): string {
+  return "<!doctype html><html><head><meta charset=\"utf-8\">"
+    + "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'\">"
+    + "<style>html,body{margin:0;height:100%;box-sizing:border-box}*,*::before,*::after{box-sizing:inherit}</style>"
+    + "</head><body>" + content + "</body></html>";
+}
+
 function stripForSpeech(text: string): string {
   return text
     .replace(/```[\s\S]*?```/g, "代码略")
@@ -148,8 +157,24 @@ export function App() {
   const [draft, setDraft] = useState<BoardEl | null>(null);
   const [cropRect, setCropRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const [editingText, setEditingText] = useState<{ id: string; value: string } | null>(null);
-  const [htmlInteractiveId, setHtmlInteractiveId] = useState<string | null>(null);
+  const [htmlLockedId, setHtmlLockedId] = useState<string | null>(null); // HTML 组件默认可直接操作，锁定后才能拖动画布穿过它
   const [confirmClear, setConfirmClear] = useState(false);
+  const toolbarRef = useRef<HTMLDivElement>(null);
+  const [toolbarFade, setToolbarFade] = useState({ left: false, right: false });
+  const updateToolbarFade = useCallback(() => {
+    const el = toolbarRef.current;
+    if (!el) return;
+    setToolbarFade({
+      left: el.scrollLeft > 4,
+      right: el.scrollLeft + el.clientWidth < el.scrollWidth - 4,
+    });
+  }, []);
+  useEffect(() => {
+    updateToolbarFade();
+    window.addEventListener("resize", updateToolbarFade);
+    const t = window.setTimeout(updateToolbarFade, 300);
+    return () => { window.removeEventListener("resize", updateToolbarFade); window.clearTimeout(t); };
+  }, [updateToolbarFade]);
   const [renamingBoard, setRenamingBoard] = useState<string | null>(null);
 
   const [input, setInput] = useState("");
@@ -1195,15 +1220,21 @@ showNotice("截图失败");
             {el.title ?? (el.type === "html" ? "交互演示" : el.type === "image" ? "图片" : el.type === "document" ? "文档" : "板书")}
           </span>
           {el.type === "html" && (
-            <button
-              type="button"
-              aria-label={htmlInteractiveId === el.id ? "锁定 HTML 组件" : "操作 HTML 组件"}
-              className="rounded-md px-2 py-0.5 text-xs font-medium text-[var(--accent)] hover:bg-black/5"
-              onPointerDown={(e) => e.stopPropagation()}
-              onClick={() => setHtmlInteractiveId(htmlInteractiveId === el.id ? null : el.id)}
-            >
-              {htmlInteractiveId === el.id ? "锁定" : "点我操作"}
-            </button>
+            <>
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-100 px-1.5 py-px text-[11px] font-semibold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+                <MousePointerClick size={12} /> 可互动
+              </span>
+              <button
+                type="button"
+                aria-label={htmlLockedId === el.id ? "解锁 HTML 组件，开始操作" : "锁定 HTML 组件，以便拖动画布"}
+                title={htmlLockedId === el.id ? "解锁后可拖滑杆/点选" : "锁定后手指/鼠标可穿过它拖动画布"}
+                className="rounded-md px-2 py-0.5 text-xs font-medium text-[var(--accent)] hover:bg-black/5"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={() => setHtmlLockedId(htmlLockedId === el.id ? null : el.id)}
+              >
+                {htmlLockedId === el.id ? "点我操作" : "锁定"}
+              </button>
+            </>
           )}
         </div>
         <div className="board-card-scroll min-h-0 flex-1 overflow-auto" style={{ touchAction: "pan-y" }}>
@@ -1213,9 +1244,9 @@ showNotice("截图失败");
             <iframe
               title={el.title ?? "HTML 演示"}
               sandbox="allow-scripts"
-              srcDoc={el.content ?? ""}
+              srcDoc={wrapInteractiveHtml(el.content ?? "")}
               className="h-full w-full border-0 bg-white"
-              style={{ pointerEvents: htmlInteractiveId === el.id ? "auto" : "none" }}
+              style={{ pointerEvents: htmlLockedId === el.id ? "none" : "auto" }}
             />
           ) : (
             <Markdown text={el.content ?? ""} className="px-4 py-3 text-[15px] text-[var(--text)]" />
@@ -1253,10 +1284,10 @@ showNotice("截图失败");
   );
 
   const examples = [
-    "讲一下导数的几何意义，在白板上画图",
+    "讲正弦函数 y=A·sin(ωx)：做个能拖滑杆改 A 和 ω 的互动演示",
+    "导数的几何意义：做个能拖动切点的互动图，看切线斜率怎么变",
+    "平抛运动：做个能调初速度和高度、点发射看轨迹的模拟",
     "这道题：已知 f(x)=x³-3x，求单调区间，板书步骤",
-    "用 HTML 做一个正弦函数图像，能拖动改振幅和周期",
-    "把三角函数公式整理成一张表放白板上",
   ];
 
   return (
@@ -1340,7 +1371,14 @@ showNotice("截图失败");
               )}
             </div>
             {/* toolbar */}
-            <div className="board-toolbar">
+            <div className="toolbar-wrap">
+            <div
+              ref={toolbarRef}
+              className="board-toolbar"
+              data-fade-left={toolbarFade.left}
+              data-fade-right={toolbarFade.right}
+              onScroll={updateToolbarFade}
+            >
               {toolBtn("select", "选择/拖动元素", MousePointer2)}
               {toolBtn("pan", "拖动画布", Hand)}
               {toolBtn("pen", "画笔批注", PenLine)}
@@ -1438,6 +1476,18 @@ aria-pressed={layer === v}
                 <Trash2 size={16} />{confirmClear && "确认清空？"}
               </button>
             </div>
+            {toolbarFade.right && (
+              <button
+                type="button"
+                aria-label="工具栏还有更多工具，点此向右滚动"
+                title="还有更多工具"
+                className="toolbar-more"
+                onClick={() => toolbarRef.current?.scrollBy({ left: 260, behavior: "smooth" })}
+              >
+                <ChevronRight size={18} />
+              </button>
+            )}
+            </div>
           </div>
 
           {/* canvas */}
@@ -1488,7 +1538,7 @@ aria-pressed={layer === v}
                 <GraduationCap size={38} strokeWidth={1.6} />
                 <p className="empty-title">从这里开始学习</p>
                 <p className="empty-description">
-                  在右边问 AI 一道题、拍张错题发过去，它会在这块白板上板书、画图、红笔批注。
+                  在右边问 AI 一道题、拍张错题发过去，它会在这块白板上板书、红笔批注，还会做能拖滑杆、点选、模拟的互动演示，让你动手试着理解。
                   你也能用画笔圈住没看懂的地方问它。
                 </p>
                 <div className="empty-suggestions">
@@ -1587,7 +1637,7 @@ aria-pressed={settings.autoSpeak}
               <div className="chat-empty">
                 <p className="chat-empty-title">今天想学什么？</p>
                 <p className="mx-auto max-w-[280px] text-sm leading-6">
-                  打字、语音、拍错题图片都行。讲解会写到左边白板上，你圈哪我讲哪。
+                  打字、语音、拍错题图片都行。讲解会写到左边白板上，适合的知识点会做成互动演示，你拖一拖、点一点就能看懂；你圈哪我讲哪。
                 </p>
               </div>
             )}
@@ -1653,6 +1703,16 @@ className={`message-bubble ${
                 className="composer-chip"
                 onClick={() => void sendMessage("把刚才讲的整理成思维导图放到白板上", { keepInput: true })}>
                 整理思维导图
+              </button>
+              <button type="button" disabled={thinking}
+                className="composer-chip"
+                onClick={() => void sendMessage("把刚才讲的内容做成互动 HTML 演示放到白板上：能拖滑杆/拖拽/点选，带即时反馈、数值读数和一个引导问题，让我动手试着理解，不要只贴静态图。先抛一个预测问题让我猜，再让我操作验证。", { keepInput: true })}>
+                <MousePointerClick size={15} /> 做成互动演示
+              </button>
+              <button type="button" disabled={thinking}
+                className="composer-chip"
+                onClick={() => void sendMessage("根据刚才讲的内容，出 3 道互动小测验做成 HTML 组件放到白板上：点选项立刻判对错并给一句解释，能重试，最后显示得分。", { keepInput: true })}>
+                互动小测验
               </button>
               <button type="button" disabled={thinking}
                 className="rounded-full border border-[var(--border)] px-3 py-1.5 text-sm hover:border-[var(--accent)] disabled:opacity-50"
@@ -1809,7 +1869,7 @@ className={`message-bubble ${
                         className="w-full rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2.5 outline-none focus:border-[var(--accent)]" />
                     </label>
                     <label className="block">
-                      <span className="mb-1 block text-[var(--dim)]">API Key（只存在这台设备的浏览器里）</span>
+                      <span className="mb-1 block text-[var(--dim)]">API Key（只存在内存里，不保存；刷新页面后要重新填）</span>
                       <input {...FIELDS.testApi.config.apiKey} aria-label="API Key" type="password" value={settings.apiKey}
                         onChange={(e) => setSettings((s) => ({ ...s, apiKey: e.target.value }))}
                         placeholder="sk-…"

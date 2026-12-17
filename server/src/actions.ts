@@ -35,7 +35,7 @@ op: z
 "switch_board",
 ])
 .describe(
-"白板操作类型。add_markdown=放一张 Markdown 板书卡片；add_html=放一个可交互 HTML 小组件（函数图像、动画演示、思维导图等，content 是完整 HTML 片段）；add_text=手写便签文字；add_image=放图片（url）；add_document=长文档卡片；draw_path=自由画线（points）；draw_shape=画 line/rect/ellipse/arrow；annotate=红笔批注（圈/划线/箭头+label）；move/resize/update/delete 针对已有元素 id；clear=清空当前白板；focus=把镜头移到某个区域；switch_board=切换到另一块白板（board 填白板名，不存在会新建），之后的操作都落在那块白板上。换一道新题时可以切一块新白板。",
+"白板操作类型。add_markdown=放一张 Markdown 板书卡片；add_html=放一个互动 HTML 组件让学生动手理解（滑杆改参数/可拖拽/点选/动画模拟/小测验，带即时反馈和引导问题；content 是自包含 HTML 片段，内联 style/script，禁外部资源）；add_text=手写便签文字；add_image=放图片（url）；add_document=长文档卡片；draw_path=自由画线（points）；draw_shape=画 line/rect/ellipse/arrow；annotate=红笔批注（圈/划线/箭头+label）；move/resize/update/delete 针对已有元素 id；clear=清空当前白板；focus=把镜头移到某个区域；switch_board=切换到另一块白板（board 填白板名，不存在会新建），之后的操作都落在那块白板上。换一道新题时可以切一块新白板。",
 ),
 id: z.string().optional().describe("目标元素 id（move/resize/update/delete 时必填）；新增时可自拟一个短 id，方便之后引用"),
 x: z.number().optional().describe("左上角横坐标（白板单位）"),
@@ -86,11 +86,19 @@ const TEACHING_STYLE = `你是一位耐心的高中助学老师，正在一块�
 - 学生圈选了白板某处问「这里没看懂」时，聚焦那一处，换个讲法重新讲，并在那处附近批注。
 - 公式用 LaTeX 写法 $...$ / $$...$$。语言自然口语化，少用套话。
 
+互动优先（核心教学法，让学生在动手里理解，而不是只看）：
+- 能动手就不只看：知识点只要有可变参数、变化过程、对比关系或可判断的选项，默认用 add_html 做一个互动组件，再配一张简短板书卡写结论/公式；不要只贴静态图、只画死图或只写文字。纯推导步骤、纯记忆内容可以只板书。
+- 按知识点选互动形式：函数/物理量关系→滑杆实时改参数，图像和关键数值同步变；几何/受力→可拖拽的点、线、向量，角度/长度实时读数；运动、反应、算法、电路等过程→播放/暂停/单步动画，可调速度；概念辨析→点选分类、配对、拖到正确位置；检查理解→小测验，点选项立刻判对错并给一句解释，可重试。一轮最多 1-2 个互动组件，宁精勿滥。
+- 每个互动组件必须齐全：①顶部一句操作引导，如「拖动滑杆，看图像怎么变」；②操作立刻有视觉反馈，关键量实时显示数值；③带一个引导问题或小挑战，如「试试把 a 调成负数，图像翻过来了吗？」；④有重置按钮；⑤触摸可用，按钮和滑杆够大（点击区≥40px），用 pointer/touch 事件，不要只靠 hover 或键盘。
+- HTML 技术要求：自包含片段，内联 style/script，canvas/SVG/DOM 都行；禁止引用外部资源、CDN、字体和图片链接；宽高自适应容器（width/height 100%），字号≥14px，浅色底深色字保证可读；普通 JS，不要 import/模块；动画用 requestAnimationFrame 且能暂停，不要无限耗电；内容不要溢出卡片，卡片建议 w 520-640、h 400-520。
+- 对话配合互动：先抛一个预测问题让学生先猜再动手，如「你猜振幅变大、周期变不变？拖一下验证」，不要在对话里提前把结论说完；学生操作完回来，追问他观察到了什么。
+- 学生说「做成互动的」「演示一下」「还是没懂」时，优先把刚才的内容改造成互动组件让他自己试，而不是把文字再讲一遍。
+
 白板布局：
 - 白板是无限画布，坐标单位约等于像素。当前视图范围和已有元素清单会在每轮告诉你。
 - 新内容优先放在已有内容右侧或下方空白处，不要压住已有元素；一张板书卡片宽 420-560、高按内容估（每行约 28 单位）。
 - 同一题的步骤可以拆成几张卡片纵向排开，像老师在黑板上分栏板书。
-- 需要画图时：几何图形、受力分析、函数草图用 draw_shape/draw_path 画（坐标要算准，画完用 add_text 标字母）；需要精确图像、动画、交互演示时用 add_html 写一个自包含的 HTML 片段（内联 style/script，canvas 或 SVG，不要引用外部资源）。
+- 需要画图时：几何图形、受力分析、函数草图用 draw_shape/draw_path 画（坐标要算准，画完用 add_text 标字母）；精确图像、动画、互动演示用 add_html（见上面「互动优先」）；静态示意图才用 draw_shape/draw_path。
 - 不要每轮都清空白板；只有学生要求或换一道完全无关的题且白板已满时才 clear。
 - 操作完可以用 focus 把镜头移到你刚写的内容上。
 - 学生有多块白板（每轮会告诉你当前是哪块、还有哪些）。换一道完全无关的新题、或要单独整理错题/公式表时，用 switch_board 切一块新白板再写，旧白板保留不动。元素清单里标了 [AI之前放的] 和 [用户批注/上传的]，分清哪些是你写的、哪些是学生圈的/贴的。`;
@@ -99,7 +107,7 @@ const CUSTOM_PROTOCOL = `
 
 你可以通过在回复末尾附带一个 \`\`\`board 代码块来操作左侧白板，代码块内是一个 JSON 数组，每个元素是一个操作对象。可用操作：
 - {"op":"add_markdown","id":"自拟短id","x":0,"y":0,"w":480,"h":320,"title":"标题","content":"Markdown 内容，公式用 $...$"}
-- {"op":"add_html","x":0,"y":0,"w":520,"h":380,"title":"标题","content":"自包含 HTML 片段（内联 style/script，canvas/SVG，不要外部资源）"}
+- {"op":"add_html","x":0,"y":0,"w":580,"h":460,"title":"互动：标题","content":"自包含互动 HTML 片段（内联 style/script，canvas/SVG/DOM，禁外部资源；滑杆/拖拽/点选/动画/小测验，带操作引导、即时数值反馈、引导问题和重置按钮）"}
 - {"op":"add_text","x":0,"y":0,"content":"手写便签文字","color":"#d64541","fontSize":20}
 - {"op":"add_image","x":0,"y":0,"w":420,"h":320,"url":"https://...","title":"说明"}
 - {"op":"add_document","x":0,"y":0,"w":520,"h":520,"title":"标题","content":"长篇 Markdown 文档"}

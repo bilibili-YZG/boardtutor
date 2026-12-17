@@ -198,7 +198,7 @@ export function applyOps(
     }
   }
 
-  if (!focus && added.length) { const f=added.find(e=>e.type==="markdown"||e.type==="document")??added[0]!; focus={x:f.x-24,y:f.y-24,w:f.w+48,h:Math.min(f.h+48,720)}; }
+  if (!focus && added.length) { const f=added.find(e=>e.type==="html")??added.find(e=>e.type==="markdown"||e.type==="document")??added[0]!; focus={x:f.x-24,y:f.y-24,w:f.w+48,h:Math.min(f.h+48,720)}; }
   return { elements: els, focus };
 }
 

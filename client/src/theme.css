@@ -2388,3 +2388,21 @@
     scroll-behavior: auto !important;
   }
 }
+
+/* Toolbar overflow hint: fade + chevron only while more tools are hidden */
+.toolbar-wrap { position: relative; }
+.board-toolbar[data-fade-right="true"] { mask-image: linear-gradient(to right, black calc(100% - 44px), transparent); -webkit-mask-image: linear-gradient(to right, black calc(100% - 44px), transparent); }
+.board-toolbar[data-fade-left="true"][data-fade-right="false"] { mask-image: linear-gradient(to right, transparent, black 36px); -webkit-mask-image: linear-gradient(to right, transparent, black 36px); }
+.board-toolbar[data-fade-left="true"][data-fade-right="true"] { mask-image: linear-gradient(to right, transparent, black 36px, black calc(100% - 44px), transparent); -webkit-mask-image: linear-gradient(to right, transparent, black 36px, black calc(100% - 44px), transparent); }
+.toolbar-more {
+  position: absolute; right: 4px; top: 50%; transform: translateY(-50%);
+  display: grid; place-items: center; width: 36px; height: 40px;
+  border: 1px solid var(--border); border-radius: 12px;
+  background: var(--surface-raised); color: var(--accent);
+  box-shadow: var(--shadow-sm); z-index: 2;
+}
+@media (max-width: 560px) {
+  .dock-button { padding-inline: 6px; font-size: 13px; gap: 4px; }
+  .dock-button.dock-layout { flex: 1.7 1 0%; }
+  .dock-utility { flex-basis: 40px; }
+}

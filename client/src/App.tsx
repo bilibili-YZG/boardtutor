@@ -2,10 +2,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUpRight, BookmarkPlus, BookOpenCheck, Camera as CameraIcon, Check, Circle, CircleStop,
-  ClipboardCheck, Crop, Download, Eraser, FileUp, GraduationCap, Hand, History,
+  ClipboardCheck, Copy, Crop, Download, Eraser, FileUp, GraduationCap, Hand, History,
   ImagePlus, Layers, Maximize, Mic, MicOff, MousePointer2, Paperclip, PenLine,
   Pencil, Play, Plus, Send, Settings, Sparkles, Square, Trash2, Type, Upload,
-  Volume2, VolumeX, X, ZoomIn, ZoomOut, Minimize, LayoutGrid, MessageSquareText, Smartphone, ChevronRight, MousePointerClick,
+  Volume2, VolumeX, X, ZoomIn, ZoomOut, Minimize, LayoutGrid, MessageSquareText, Smartphone, ChevronRight, ChevronUp, MousePointerClick, MoreHorizontal, Scan,
 } from "lucide-react";
 import { api } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
@@ -14,7 +14,8 @@ import type { Actions } from "../../server/src/actions";
 const FIELDS = actionFields<typeof Actions>();
 import {
   applyOps, boardSummary, focusContext, newId, shiftEl, INK, RED,
-  type BoardEl, type BoardOp, type Camera, type Pt,
+  validateLanding, wantsInteractive, wantsBoard, wantsEdit, estimateContentHeight, CARD_HEADER_H, MAX_AUTO_H,
+  type BoardEl, type BoardOp, type Camera, type Pt, type LandingReport,
 } from "./board";
 import { Markdown } from "./markdown";
 import { captureBoardImage, downloadBlob, exportBoardPng } from "./exportPng";
@@ -32,9 +33,9 @@ type Tool = "select" | "pan" | "pen" | "ellipse" | "rect" | "arrow" | "text" | "
 type Layer = "all" | "ai" | "user";
 type Panel = null | "settings" | "mistakes" | "history" | "transfer" | "saveMistake";
 type PortraitLayout = "drawer" | "split" | "floating" | "columns" | "focus" | "conversation";
-const LAYOUTS: [PortraitLayout,string,string][] = [["drawer","底部抽屉","对话从底部展开，可拖高低"],["split","上下分屏","上白板下对话同时看"],["floating","悬浮小窗","可拖动缩放最小化"],["columns","左右分栏","左白板右对话"],["focus","沉浸白板","只留悬浮输入框"],["conversation","对话全屏","专注阅读提问"]];
+const LAYOUTS: [PortraitLayout,string,string][] = [["drawer","底部抽屉","白板全屏，对话从底部展开，可拖高低"],["split","上下分屏","上白板下对话，互不遮挡同时看"],["floating","悬浮小窗","对话小窗可拖动、缩放、最小化"],["columns","左右分栏","左白板右对话，适合大屏"],["focus","沉浸白板","只留悬浮输入框，专注看板书"],["conversation","对话全屏","专注阅读和提问，白板先收起"]];
 const DEFAULT_CAMERA: Camera = { x: 24, y: 24, zoom: 1.15 };
-const MIN_ZOOM = 0.12, MAX_ZOOM = 3, READ_MIN_ZOOM = 0.85, READ_MAX_ZOOM = 1.35;
+const MIN_ZOOM = 0.12, MAX_ZOOM = 3, READ_MAX_ZOOM = 1.35;
 
 const SUBJECTS = ["数学", "物理", "化学", "语文", "英语", "生物", "其他"];
 const PRESETS = [
@@ -94,10 +95,20 @@ async function processImageFile(file: File): Promise<{ dataBase64: string; mimeT
 
 // AI-generated interactive HTML runs sandboxed with no network: CSP blocks
 // fetch/beacon/external images so a component can only compute locally.
-function wrapInteractiveHtml(content: string): string {
+// The board never CSS-scales a card (that rasterizes the iframe/markdown as
+// a bitmap texture and text goes blurry at any zoom != 1, worst in Android
+// WebView). Cards are laid out at final screen pixels instead; the iframe
+// document itself carries `zoom` equal to the camera zoom, so its layout
+// width stays the designed board width while text is re-rasterized crisply
+// at the displayed size. Zoom changes arrive by postMessage (no reload, so
+// component state survives pinch/wheel zoom) and re-fire resize so canvas
+// components redraw at the new size.
+function wrapInteractiveHtml(content: string, zoom: number): string {
+  const z = Math.round(zoom * 100) / 100;
   return "<!doctype html><html><head><meta charset=\"utf-8\">"
     + "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; media-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'; base-uri 'none'\">"
-    + "<style>html,body{margin:0;height:100%;box-sizing:border-box}*,*::before,*::after{box-sizing:inherit}</style>"
+    + "<style>html{zoom:" + z + "}html,body{margin:0;height:100%;box-sizing:border-box}*,*::before,*::after{box-sizing:inherit}</style>"
+    + "<script>window.addEventListener('message',function(e){var d=e.data;if(d&&d.type==='aizhu-zoom'&&typeof d.zoom==='number'&&d.zoom>0){document.documentElement.style.zoom=d.zoom;window.dispatchEvent(new Event('resize'));}});</script>"
     + "</head><body>" + content + "</body></html>";
 }
 
@@ -117,6 +128,24 @@ interface RecognitionLike {
   start: () => void; stop: () => void;
 }
 
+async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    let ok = false;
+    try { ok = document.execCommand("copy"); } catch { /* ignore */ }
+    ta.remove();
+    return ok;
+  }
+}
+
 export function App() {
   const queryClient = useQueryClient();
   const [settings, setSettings] = useState<Settings>(loadSettings);
@@ -124,7 +153,10 @@ export function App() {
   const [portraitLayout, setPortraitLayout] = useState<PortraitLayout>(()=>{try{const v=localStorage.getItem("aizhu-layout");return LAYOUTS.some(l=>l[0]===v)?(v as PortraitLayout):(window.innerWidth>=1100?"columns":"drawer");}catch{return "drawer";}});
   const [chatRatio, setChatRatio] = useState(()=>{try{return Number(localStorage.getItem("aizhu-chat-ratio"))||0.42;}catch{return 0.42;}});
   const [chatOpen, setChatOpen] = useState(true);
+  const [gripDragging, setGripDragging] = useState(false);
   const [layoutMenu, setLayoutMenu] = useState(false);
+  const [toolMenu, setToolMenu] = useState(false);
+  const [chatOcclusion, setChatOcclusion] = useState(0);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [installPrompt, setInstallPrompt] = useState<any>(null);
   const [floatRect, setFloatRect] = useState(()=>{try{return JSON.parse(localStorage.getItem("aizhu-float")||"null")||{x:24,y:90,w:340,h:440};}catch{return{x:24,y:90,w:340,h:440};}});
@@ -132,8 +164,9 @@ export function App() {
   useEffect(()=>{try{localStorage.setItem("aizhu-layout",portraitLayout);}catch{}},[portraitLayout]);
   useEffect(()=>{try{localStorage.setItem("aizhu-chat-ratio",String(chatRatio));localStorage.setItem("aizhu-float",JSON.stringify(floatRect));}catch{}},[chatRatio,floatRect]);
   useEffect(()=>{const f=()=>setIsFullscreen(!!document.fullscreenElement);document.addEventListener("fullscreenchange",f);const b=(e:any)=>{e.preventDefault();setInstallPrompt(e);};window.addEventListener("beforeinstallprompt",b);return()=>{document.removeEventListener("fullscreenchange",f);window.removeEventListener("beforeinstallprompt",b);};},[]);
-  const toggleFullscreen=useCallback(async()=>{try{if(document.fullscreenElement){await document.exitFullscreen();}else{await document.documentElement.requestFullscreen();try{await (screen.orientation as any)?.lock?.("landscape");}catch{}}}catch{}},[]);
-  const openChat=useCallback(()=>{setChatOpen(true);setFloatMin(false);setTab("chat");},[]);
+  const toggleFullscreen=useCallback(async()=>{try{if(document.fullscreenElement){await document.exitFullscreen();}else{await document.documentElement.requestFullscreen();}}catch{setNotice("当前环境不支持全屏，打开网页版 board.slpd.club 可全屏使用");window.setTimeout(()=>setNotice(""),3600);}},[]);
+  const chatCollapsed = chatRatio <= 0.02;
+  const openChat=useCallback(()=>{setChatOpen(true);setFloatMin(false);setTab("chat");setChatRatio((r)=>(r<0.2?0.42:r));},[]);
   const effectiveLayout = portraitLayout;
   const visibleChat = chatOpen && !(portraitLayout==="floating" && floatMin);
   const dragFloat=(mode:"move"|"resize")=>(e:React.PointerEvent)=>{e.preventDefault();const x0=e.clientX,y0=e.clientY,r0={...floatRect};const mv=(ev:PointerEvent)=>{if(mode==="move")setFloatRect({x:Math.max(0,Math.min(innerWidth-80,r0.x+ev.clientX-x0)),y:Math.max(0,Math.min(innerHeight-80,r0.y+ev.clientY-y0)),w:r0.w,h:r0.h});else setFloatRect({x:r0.x,y:r0.y,w:Math.max(260,Math.min(innerWidth-r0.x,r0.w+ev.clientX-x0)),h:Math.max(300,Math.min(innerHeight-r0.y,r0.h+ev.clientY-y0))});};const up=()=>{removeEventListener("pointermove",mv);removeEventListener("pointerup",up);};addEventListener("pointermove",mv);addEventListener("pointerup",up);};
@@ -145,6 +178,7 @@ export function App() {
   const [boards, setBoards] = useState<BoardState[]>([]);
   const [activeBoardId, setActiveBoardId] = useState<number | null>(null);
   const [messages, setMessages] = useState<ChatMsg[]>([]);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
   const loadedSessionRef = useRef<number | null>(null);
   const savedBoardRef = useRef<Map<number, string>>(new Map());
   const boardsRef = useRef<BoardState[]>([]);
@@ -157,7 +191,66 @@ export function App() {
   const [draft, setDraft] = useState<BoardEl | null>(null);
   const [cropRect, setCropRect] = useState<{ x: number; y: number; w: number; h: number } | null>(null);
   const [editingText, setEditingText] = useState<{ id: string; value: string } | null>(null);
+  const [editDraft, setEditDraft] = useState<{
+    id: string; type: BoardEl["type"]; title: string; content: string; label: string; color: string;
+  } | null>(null);
+  // One-step undo for destructive board changes (user delete/clear/edit
+  // and AI delete/update/clear), so 删改 is never a one-way door.
+  const [undoSnapshot, setUndoSnapshot] = useState<{ boardId: number; elements: BoardEl[]; label: string } | null>(null);
+  useEffect(() => {
+    if (!undoSnapshot) return;
+    const t = window.setTimeout(() => setUndoSnapshot(null), 12000);
+    return () => window.clearTimeout(t);
+  }, [undoSnapshot]);
   const [htmlLockedId, setHtmlLockedId] = useState<string | null>(null); // HTML 组件默认可直接操作，锁定后才能拖动画布穿过它
+  // srcDoc is cached per element so camera zoom never reloads a component;
+  // live zoom is pushed into the document by postMessage instead.
+  const htmlSrcRef = useRef(new Map<string, { content: string; src: string }>());
+  const htmlFrameRefs = useRef(new Map<string, HTMLIFrameElement>());
+  const postZoomToFrames = useCallback((zoom: number) => {
+    const z = Math.round(zoom * 100) / 100;
+    for (const frame of htmlFrameRefs.current.values()) {
+      frame.contentWindow?.postMessage({ type: "aizhu-zoom", zoom: z }, "*");
+    }
+  }, []);
+  // Card height follows content, measured exactly: markdown/document
+  // card bodies are observed; their natural height (screen px, fonts
+  // scale with zoom) divided by zoom + header is the board-unit height
+  // the card should have. Cards the user resized by hand (autoH=false)
+  // are left alone. The estimate in board.ts covers the first paint.
+  const zoomRef = useRef(1.15);
+  const measureObserverRef = useRef<ResizeObserver | null>(null);
+  const measureCardBody = useCallback((node: HTMLDivElement | null) => {
+    if (!node) return;
+    if (!measureObserverRef.current) {
+      measureObserverRef.current = new ResizeObserver((entries) => {
+        for (const entry of entries) {
+          const el = entry.target as HTMLElement;
+          const id = el.dataset.measureId;
+          if (!id || !el.isConnected || el.offsetHeight === 0) continue;
+          const z = Math.max(0.05, zoomRef.current);
+          const measured = Math.round(CARD_HEADER_H + el.offsetHeight / z);
+          setBoards((prev) => {
+            let changed = false;
+            const next = prev.map((b) => {
+              const target = b.elements.find((e) => e.id === id);
+              if (!target || target.autoH === false) return b;
+              if (target.type !== "markdown" && target.type !== "document") return b;
+              const fitted = Math.min(MAX_AUTO_H[target.type] ?? 980, Math.max(110, measured));
+              if (Math.abs(fitted - target.h) <= 6) return b;
+              changed = true;
+              return {
+                ...b,
+                elements: b.elements.map((e) => (e.id === id ? { ...e, h: fitted, autoH: true } : e)),
+              };
+            });
+            return changed ? next : prev;
+          });
+        }
+      });
+    }
+    measureObserverRef.current.observe(node);
+  }, []);
   const [confirmClear, setConfirmClear] = useState(false);
   const toolbarRef = useRef<HTMLDivElement>(null);
   const [toolbarFade, setToolbarFade] = useState({ left: false, right: false });
@@ -181,12 +274,15 @@ export function App() {
   const [attachments, setAttachments] = useState<Attachment[]>([]);
   const [focusEl, setFocusEl] = useState<BoardEl | null>(null);
   const [thinking, setThinking] = useState(false);
+  const [thinkingLabel, setThinkingLabel] = useState("老师在白板上写");
   const [quizAnswering, setQuizAnswering] = useState(false);
   const [speaking, setSpeaking] = useState(false);
   const [listening, setListening] = useState(false);
 
   const boardWrapRef = useRef<HTMLDivElement>(null);
   const chatScrollRef = useRef<HTMLDivElement>(null);
+  const chatPaneRef = useRef<HTMLElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
   const attachInputRef = useRef<HTMLInputElement>(null);
   const boardFileRef = useRef<HTMLInputElement>(null);
   const importInputRef = useRef<HTMLInputElement>(null);
@@ -195,11 +291,45 @@ export function App() {
   const board = boards.find((b) => b.id === activeBoardId) ?? boards[0];
   const elements = board?.elements ?? [];
   const camera = board?.camera ?? { ...DEFAULT_CAMERA };
+  zoomRef.current = camera.zoom;
   const visibleElements = useMemo(
     () => elements.filter((e) => layer === "all" || e.author === layer),
     [elements, layer],
   );
   const selected = elements.find((e) => e.id === selectedId) ?? null;
+
+  useEffect(() => {
+    const raf = window.requestAnimationFrame(() => postZoomToFrames(camera.zoom));
+    return () => window.cancelAnimationFrame(raf);
+  }, [camera.zoom, postZoomToFrames]);
+
+  // Floating board controls (zoom / selection bar) sit above whatever
+  // chat surface covers the board's bottom edge, instead of hiding
+  // underneath the drawer or the focus-mode composer.
+  useEffect(() => {
+    const pane = chatPaneRef.current;
+    if (!pane || (portraitLayout !== "drawer" && portraitLayout !== "focus")) {
+      setChatOcclusion(0);
+      return;
+    }
+    const update = () => {
+      const h = visibleChat || portraitLayout === "focus" ? pane.clientHeight + (portraitLayout === "focus" ? 16 : 0) : 0;
+      setChatOcclusion((prev) => (Math.abs(prev - h) > 1 ? h : prev));
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(pane);
+    return () => ro.disconnect();
+  }, [portraitLayout, visibleChat]);
+
+  // Composer grows with the draft (1 line idle, up to ~5 lines) instead
+  // of permanently reserving a tall two-line box.
+  useEffect(() => {
+    const ta = composerRef.current;
+    if (!ta) return;
+    ta.style.height = "auto";
+    ta.style.height = `${Math.min(132, Math.max(40, ta.scrollHeight))}px`;
+  }, [input]);
 
   const noticeTimer=useRef(0);
   const showNotice = useCallback((msg: string) => {
@@ -295,23 +425,137 @@ export function App() {
     [board, updateBoard],
   );
 
+  // ---- user-side board editing (delete / modify / duplicate, undoable) ----
+  const snapshotForUndo = useCallback((label: string, boardId?: number, els?: BoardEl[]) => {
+    const b = boardId !== undefined ? boardsRef.current.find((x) => x.id === boardId) : board;
+    if (!b) return;
+    setUndoSnapshot({ boardId: b.id, elements: els ?? b.elements, label });
+  }, [board]);
+
+  const deleteElement = useCallback((el: BoardEl) => {
+    snapshotForUndo(`已删除${el.title ? `《${el.title}》` : "选中的内容"}`);
+    setElements((els) => els.filter((x) => x.id !== el.id));
+    setSelectedId((cur) => (cur === el.id ? null : cur));
+    setEditDraft((cur) => (cur?.id === el.id ? null : cur));
+  }, [setElements, snapshotForUndo]);
+
+  const duplicateElement = useCallback((el: BoardEl) => {
+    const copy: BoardEl = {
+      ...shiftEl(el, 28, 28),
+      id: newId(el.type),
+      title: el.title ? `${el.title}（副本）` : el.title,
+      author: "user",
+    };
+    setElements((els) => [...els, copy]);
+    setSelectedId(copy.id);
+    showNotice("已复制一份，拖动标题栏可以挪开");
+  }, [setElements, showNotice]);
+
+  const openEditor = useCallback((el: BoardEl) => {
+    setSelectedId(el.id);
+    setEditDraft({
+      id: el.id, type: el.type,
+      title: el.title ?? "", content: el.content ?? "",
+      label: el.label ?? "", color: el.color ?? RED,
+    });
+  }, []);
+
+  const saveEditor = useCallback(() => {
+    if (!editDraft) return;
+    const target = elements.find((e) => e.id === editDraft.id);
+    if (!target) { setEditDraft(null); return; }
+    snapshotForUndo(`已修改${target.title ? `《${target.title}》` : "选中的内容"}`);
+    setElements((els) => els.map((e) => {
+      if (e.id !== editDraft.id) return e;
+      const content = editDraft.content;
+      const refit = e.type === "markdown" || e.type === "document" || e.type === "text";
+      return {
+        ...e,
+        title: editDraft.title.trim() || undefined,
+        content: e.type === "image" || e.type === "shape" || e.type === "path" ? e.content : content,
+        label: editDraft.label.trim() || undefined,
+        color: e.type === "text" || e.type === "shape" || e.type === "path" ? editDraft.color : e.color,
+        ...(refit ? { h: estimateContentHeight(e.type, content, e.w, e.fontSize), autoH: true } : {}),
+      };
+    }));
+    setEditDraft(null);
+    showNotice("已保存修改");
+  }, [editDraft, elements, setElements, showNotice, snapshotForUndo]);
+
   const fitCamera = useCallback(
     (rect: { x: number; y: number; w: number; h: number }, boardId?: number, reading=false) => {
       const wrap = boardWrapRef.current;
       const vw = Math.max(80, wrap?.clientWidth ?? 800);
       const vh = Math.max(80, wrap?.clientHeight ?? 600);
-      const fit=Math.min(vw / Math.max(rect.w, 1), vh / Math.max(rect.h, 1));
-      const zoom = reading ? Math.min(READ_MAX_ZOOM, Math.max(READ_MIN_ZOOM, fit)) : Math.min(1.4, Math.max(MIN_ZOOM, fit));
+      // 抽屉/悬浮输入框盖住白板底部，镜头只对准没被盖住的那块区域，
+      // 新内容不会落到抽屉后面。
+      const paneH = chatPaneRef.current?.clientHeight ?? 0;
+      const occluded =
+        portraitLayout === "drawer" && chatOpen
+          ? Math.min(vh, paneH)
+          : portraitLayout === "focus"
+            ? chatOpen
+              ? Math.min(vh, paneH + 16)
+              : 110
+            : 0;
+      const visH = Math.max(120, vh - occluded);
+      let zoom: number;
+      let camY: number;
+      if (reading) {
+        // 按宽度定阅读缩放（不再用下限把卡片撑出屏幕）；高卡片顶对齐，
+        // 标题和开头先露出来，矮内容在可见区居中。
+        zoom = Math.min(READ_MAX_ZOOM, Math.max(0.55, (vw - 16) / Math.max(rect.w, 1)));
+        camY =
+          rect.h * zoom <= visH - 16
+            ? visH / 2 - (rect.y + rect.h / 2) * zoom
+            : 12 - rect.y * zoom;
+      } else {
+        const fit = Math.min(vw / Math.max(rect.w, 1), visH / Math.max(rect.h, 1));
+        zoom = Math.min(1.4, Math.max(MIN_ZOOM, fit));
+        camY = visH / 2 - (rect.y + rect.h / 2) * zoom;
+      }
       const cam: Camera = {
         zoom,
         x: vw / 2 - (rect.x + rect.w / 2) * zoom,
-        y: vh / 2 - (rect.y + rect.h / 2) * zoom,
+        y: camY,
       };
       const targetId = boardId ?? board?.id;
       if (targetId !== undefined) updateBoard(targetId, (b) => ({ ...b, camera: cam }));
     },
-    [board, updateBoard],
+    [board, updateBoard, portraitLayout, chatOpen, chatRatio],
   );
+
+  // A board built on desktop can open on a phone with its cards
+  // spilling off the right edge (saved camera). Once per board per
+  // session, if the content doesn't fit the visible board width,
+  // refit the camera to it instead of leaving it clipped.
+  const fittedBoardsRef = useRef<Set<string>>(new Set());
+  useEffect(() => {
+    if (!board || !board.elements.length || loadedSessionRef.current === null) return;
+    const key = `${loadedSessionRef.current}:${board.id}`;
+    if (fittedBoardsRef.current.has(key)) return;
+    const wrap = boardWrapRef.current;
+    if (!wrap || wrap.clientWidth < 80) return;
+    const vw = wrap.clientWidth;
+    const cam = board.camera;
+    const minX = Math.min(...board.elements.map((e) => e.x));
+    const maxX = Math.max(...board.elements.map((e) => e.x + e.w));
+    const screenLeft = cam.x + minX * cam.zoom;
+    const screenRight = cam.x + maxX * cam.zoom;
+    if (screenLeft < -24 || screenRight > vw + 24) {
+      const minY = Math.min(...board.elements.map((e) => e.y));
+      const maxY = Math.max(...board.elements.map((e) => e.y + e.h));
+      // No cleanup-cancel: board identity changes as card heights are
+      // measured right after load, and cancelling here would lose the
+      // fit. Mark fitted only once it actually applies.
+      window.setTimeout(() => {
+        fittedBoardsRef.current.add(key);
+        fitCamera({ x: minX - 12, y: minY - 12, w: maxX - minX + 24, h: maxY - minY + 24 }, board.id, true);
+      }, 80);
+    } else {
+      fittedBoardsRef.current.add(key);
+    }
+  }, [board, fitCamera]);
 
   const viewRect = useCallback(() => {
     const wrap = boardWrapRef.current;
@@ -387,11 +631,16 @@ export function App() {
 
 // ---- AI ops application (with multi-board switching) ----
 const applyAiOps = useCallback(
-async (ops: BoardOp[]) => {
-if (!activeSessionId) return;
+async (ops: BoardOp[]): Promise<LandingReport> => {
+const report: LandingReport = { added: [], touched: [], deleted: [], missedIds: [], cleared: false };
+if (!activeSessionId) return report;
 let currentBoards = boardsRef.current;
 let targetId = activeBoardId?? currentBoards[0]?.id;
-if (targetId === undefined) return;
+if (targetId === undefined) return report;
+if (ops.some((o) => o.op === "delete" || o.op === "clear" || o.op === "update")) {
+const target = currentBoards.find((b) => b.id === targetId);
+if (target) setUndoSnapshot({ boardId: target.id, elements: target.elements, label: "AI 删改了白板内容" });
+}
 let segment: BoardOp[] = [];
 let lastFocus: { x: number; y: number; w: number; h: number} | null = null;
 let focusBoardId = targetId;
@@ -406,6 +655,11 @@ if (result.focus) {
 lastFocus = result.focus;
 focusBoardId = tid;
 }
+report.added.push(...result.report.added);
+report.touched.push(...result.report.touched);
+report.deleted.push(...result.report.deleted);
+report.missedIds.push(...result.report.missedIds);
+report.cleared = report.cleared || result.report.cleared;
 return {...b, elements: result.elements};
 });
 segment = [];
@@ -445,6 +699,7 @@ if (lastFocus) {
 const rect = lastFocus;
 window.setTimeout(() => fitCamera(rect, focusBoardId, true), 60);
 }
+return report;
 },
 [activeBoardId, activeSessionId, fitCamera, showNotice],
 );
@@ -487,9 +742,16 @@ setSessionTitle(title);
 void api.renameSession({ id: activeSessionId, title}).catch(() => undefined);
 void queryClient.invalidateQueries({ queryKey: ["sessions"]});
 }
-const summary =
-`当前白板：「${board.name}」（共 ${boards.length} 块白板：${boards.map((b) => `「${b.name}」`).join("、")}）\n` +
-boardSummary(board.elements, viewRect());
+const summaryOf = (b: BoardState) =>
+`当前白板：「${b.name}」（共 ${boardsRef.current.length} 块白板：${boardsRef.current.map((x) => `「${x.name}」`).join("、")}）\n` +
+boardSummary(b.elements, viewRect());
+const chatConfig =
+settings.mode === "custom"
+? {
+baseUrl: settings.baseUrl, apiKey: settings.apiKey,
+model: settings.model, temperature: settings.temperature,
+}
+: null;
 try {
 const result = await api.chat({
 sessionId: activeSessionId,
@@ -497,22 +759,85 @@ message: fullMessage,
 images: imageAtts.map((a) => ({
 dataBase64: a.dataBase64, mimeType: a.mimeType, blobKey: a.blobKey,
 })),
-boardSummary: summary,
+boardSummary: summaryOf(board),
 focusContext: focus? focusContext(focus, board.elements): undefined,
-config:
-settings.mode === "custom"
-? {
-baseUrl: settings.baseUrl, apiKey: settings.apiKey,
-model: settings.model, temperature: settings.temperature,
-}
-: null,
+config: chatConfig,
 });
 setMessages((prev) => [
 ...prev,
 { id: newId("msg"), role: "assistant", content: result.reply, imageUrls: []},
 ]);
-await applyAiOps(result.boardOps as BoardOp[]);
-if (settings.autoSpeak) speak(result.reply);
+const report = await applyAiOps(result.boardOps as BoardOp[]);
+// 板书落地校验：要求了互动/板书却没真落到白板（或回复声称落了其实没有、
+// 操作指向不存在的元素）时，自动追问一轮让 AI 补上，不用学生再催。
+const wantInteractive = wantsInteractive(message);
+const wantEdit = wantsEdit(message);
+const problems = validateLanding(report, {
+wantInteractive,
+wantBoard: wantsBoard(message),
+wantEdit,
+reply: result.reply,
+});
+let spoken = result.reply;
+if (problems.length) {
+setThinkingLabel(wantInteractive ? "互动组件没落到白板，正在重新做" : wantEdit ? "删改没落到白板，正在重新改" : "板书没落到白板，正在重新写");
+const landedBoard =
+boardsRef.current.find((b) => report.added.some((e) => b.elements.some((x) => x.id === e.id))) ??
+boardsRef.current.find((b) => b.id === board.id) ??
+board;
+const correction =
+`【系统校验·不是学生的话】上一轮没有真正落到白板上：${problems.join("；")}。\n` +
+`学生原话：「${message.slice(0, 300)}」\n` +
+`现在直接补上，不要重复已经放好的卡片，不要只用文字描述、不要声称已放好却不发操作：\n` +
+(wantInteractive
+? `- 必须用 add_html 放一个真能操作的互动组件（滑杆/拖拽/点选，带即时数值反馈、一个引导问题和重置按钮），放在已有内容旁边不重叠处，卡片宽度不要超过当前视图宽度。\n`
+: wantEdit
+? `- 必须用 update/delete/move/resize 操作元素清单里的真实 id 真正删改已有内容：update 给修改后的完整 content/title，删掉就发 delete。只新增一张新卡、把旧内容留在板上不算改好。\n`
+: `- 必须用 add_markdown / draw_shape / draw_path / annotate 等操作把内容真正写到白板上；引用已有元素时用元素清单里的真实 id。\n`) +
+`对话回复只用一句话引导学生看白板/动手操作。`;
+try {
+const retry = await api.chat({
+sessionId: activeSessionId,
+message: correction,
+images: [],
+boardSummary: summaryOf(landedBoard),
+config: chatConfig,
+persistUser: false,
+});
+const retryReport = await applyAiOps(retry.boardOps as BoardOp[]);
+const stillBad = validateLanding(retryReport, {
+wantInteractive,
+wantBoard: wantsBoard(message),
+wantEdit,
+reply: retry.reply,
+});
+setMessages((prev) => [
+...prev,
+{ id: newId("msg"), role: "assistant", content: retry.reply, imageUrls: []},
+...(stillBad.length
+? [{
+id: newId("msg"), role: "assistant" as const, imageUrls: [],
+content: wantInteractive
+? "⚠️ 校验了两次，互动组件还是没能落到白板上。点下面的「互动演示」再让我做一次，或换个说法。"
+: wantEdit
+? "⚠️ 校验了两次，删改还是没能落到白板上。你也可以先选中那张卡片，点「编辑」或删除自己改；或再发一次让我改。"
+: "⚠️ 校验了两次，板书还是没能落到白板上。再发一次，我重新写。",
+}]
+: []),
+]);
+if (stillBad.length) showNotice(wantInteractive ? "互动组件没落到白板，已提醒重做" : "板书没落到白板，已提醒重发");
+spoken = retry.reply;
+} catch {
+setMessages((prev) => [
+...prev,
+{
+id: newId("msg"), role: "assistant", imageUrls: [],
+content: "⚠️ 刚才那轮没落到白板上，自动重试也失败了。再发一次试试。",
+},
+]);
+}
+}
+if (settings.autoSpeak) speak(spoken);
 void queryClient.invalidateQueries({ queryKey: ["sessions"]});
 } catch (e) {
 const errText = e instanceof Error? e.message: "发送失败，再试一次";
@@ -523,6 +848,7 @@ setMessages((prev) => [
 if (!opts?.keepInput) setInput(message);
 } finally {
 setThinking(false);
+setThinkingLabel("老师在白板上写");
 }
 },
 [
@@ -533,7 +859,7 @@ settings, showNotice, speak, thinking, viewRect, applyAiOps,
 
 useEffect(() => {
 const el = chatScrollRef.current;
-if (el) el.scrollTop = el.scrollHeight;
+if (el && messages.length) el.scrollTop = el.scrollHeight;
 }, [messages, thinking, tab]);
 
 // ---- attachments / uploads ----
@@ -704,8 +1030,7 @@ const elId = elNode?.dataset.elId;
 const el = elId? elements.find((x) => x.id === elId): undefined;
 
 if (tool === "eraser" && el) {
-setElements((els) => els.filter((x) => x.id!== el.id));
-if (selectedId === el.id) setSelectedId(null);
+deleteElement(el);
 return;
 }
 if (resizeEl?.dataset.resizeId) {
@@ -820,6 +1145,7 @@ x.id === orig.id
 ...x,
 w: Math.max(90, orig.w + (bp.x - drag.startBoard.x)),
 h: Math.max(50, orig.h + (bp.y - drag.startBoard.y)),
+autoH: false,
 }
 : x,
 ),
@@ -907,9 +1233,12 @@ setCropRect(null);
 
 useEffect(() => {
 const onKey = (e: KeyboardEvent) => {
+if (e.key === "Escape") { setToolMenu(false); setLayoutMenu(false); }
 const t = e.target as HTMLElement;
 if (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable) return;
 if ((e.key === "Delete" || e.key === "Backspace") && selectedId) {
+const b = boardsRef.current.find((x) => x.elements.some((el) => el.id === selectedId));
+if (b) setUndoSnapshot({ boardId: b.id, elements: b.elements, label: "已删除选中的内容" });
 setElements((els) => els.filter((x) => x.id!== selectedId));
 setSelectedId(null);
 }
@@ -1085,7 +1414,8 @@ showNotice("截图失败");
   // ---- element rendering ----
   const badge = (el: BoardEl) => (
     <span
-      className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-px text-[11px] font-semibold ${
+      style={{ fontSize: Math.max(9, Math.min(12, 11 * camera.zoom)) }}
+      className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-px font-semibold ${
         el.author === "user" ? "bg-red-100 text-[var(--red)] dark:bg-red-950" : "bg-[var(--accent-soft)] text-[var(--accent)]"
       }`}
     >
@@ -1158,13 +1488,18 @@ showNotice("截图失败");
 
   const renderCard = (el: BoardEl) => {
     const isSelected = selectedId === el.id;
+    // Screen-pixel geometry (integer-rounded): text inside is laid out and
+    // rasterized at its final size, so it stays sharp at every zoom.
+    const z = camera.zoom;
+    const sx = Math.round(el.x * z), sy = Math.round(el.y * z);
+    const sw = Math.max(24, Math.round(el.w * z)), sh = Math.max(20, Math.round(el.h * z));
     if (el.type === "text") {
       return (
         <div
           key={el.id}
           data-el-id={el.id}
           className="board-el-in absolute"
-          style={{ left: el.x, top: el.y, width: el.w, minHeight: el.h }}
+          style={{ left: sx, top: sy, width: sw, minHeight: sh }}
           onDoubleClick={() => setEditingText({ id: el.id, value: el.content ?? "" })}
         >
           {editingText?.id === el.id ? (
@@ -1184,7 +1519,7 @@ showNotice("截图失败");
               }}
               onPointerDown={(e) => e.stopPropagation()}
               className="font-hand w-full rounded-lg border-2 border-dashed border-[var(--red)] bg-[var(--card)] p-2 outline-none"
-              style={{ color: el.color ?? RED, fontSize: el.fontSize ?? 20 }}
+              style={{ color: el.color ?? RED, fontSize: (el.fontSize ?? 20) * z }}
               rows={2}
             />
           ) : (
@@ -1192,7 +1527,7 @@ showNotice("截图失败");
               className={`font-hand flex items-start gap-1.5 whitespace-pre-wrap ${
                 isSelected ? "rounded-lg outline-2 outline-dashed outline-[var(--red)]" : ""
               }`}
-              style={{ color: el.color ?? RED, fontSize: el.fontSize ?? 20, lineHeight: 1.35 }}
+              style={{ color: el.color ?? RED, fontSize: (el.fontSize ?? 20) * z, lineHeight: 1.35 }}
             >
               {el.author === "user" && badge(el)}
               <span>{el.content}</span>
@@ -1208,27 +1543,30 @@ showNotice("截图失败");
         className={`board-el-in absolute flex flex-col overflow-hidden board-card rounded-2xl border bg-[var(--card)] ${
           isSelected ? "border-[var(--accent)]" : "border-[var(--border)]"
         }`}
-        style={{ left: el.x, top: el.y, width: el.w, height: el.h }}
+        style={{ left: sx, top: sy, width: sw, height: sh }}
       >
         <div
           data-drag-handle
-          className="flex shrink-0 cursor-move items-center gap-2 border-b border-[var(--border)] bg-black/[0.03] px-3 py-1.5 select-none dark:bg-white/[0.04]"
-          style={{ touchAction: "none" }}
+          title="拖动移动 · 双击编辑内容"
+          onDoubleClick={() => openEditor(el)}
+          className="flex shrink-0 cursor-move items-center gap-2 border-b border-[var(--border)] bg-black/[0.03] px-3 select-none dark:bg-white/[0.04]"
+          style={{ touchAction: "none", height: Math.max(28, Math.min(46, 38 * z)) }}
         >
           {badge(el)}
-          <span className="font-hand min-w-0 flex-1 truncate text-[15px] font-bold">
+          <span className="font-hand min-w-0 flex-1 truncate font-bold" style={{ fontSize: Math.max(11, Math.min(18, 15 * z)) }}>
             {el.title ?? (el.type === "html" ? "交互演示" : el.type === "image" ? "图片" : el.type === "document" ? "文档" : "板书")}
           </span>
           {el.type === "html" && (
             <>
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-100 px-1.5 py-px text-[11px] font-semibold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300">
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-100 px-1.5 py-px font-semibold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300" style={{ fontSize: Math.max(9, Math.min(12, 11 * z)) }}>
                 <MousePointerClick size={12} /> 可互动
               </span>
               <button
                 type="button"
                 aria-label={htmlLockedId === el.id ? "解锁 HTML 组件，开始操作" : "锁定 HTML 组件，以便拖动画布"}
                 title={htmlLockedId === el.id ? "解锁后可拖滑杆/点选" : "锁定后手指/鼠标可穿过它拖动画布"}
-                className="rounded-md px-2 py-0.5 text-xs font-medium text-[var(--accent)] hover:bg-black/5"
+                className="rounded-md px-2 py-0.5 font-medium text-[var(--accent)] hover:bg-black/5"
+                style={{ fontSize: Math.max(10, Math.min(13, 12 * z)), minHeight: 0, minWidth: 0 }}
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={() => setHtmlLockedId(htmlLockedId === el.id ? null : el.id)}
               >
@@ -1237,19 +1575,40 @@ showNotice("截图失败");
             </>
           )}
         </div>
-        <div className="board-card-scroll min-h-0 flex-1 overflow-auto" style={{ touchAction: "pan-y" }}>
+        <div
+          className="board-card-scroll min-h-0 flex-1"
+          style={{ touchAction: "pan-y", overflow: el.type === "html" ? "hidden" : "auto" }}
+        >
           {el.type === "image" && el.url ? (
             <img src={el.url} alt={el.title ?? "白板图片"} className="h-full w-full object-contain" draggable={false} />
           ) : el.type === "html" ? (
             <iframe
+              ref={(node) => {
+                if (node) htmlFrameRefs.current.set(el.id, node);
+                else htmlFrameRefs.current.delete(el.id);
+              }}
               title={el.title ?? "HTML 演示"}
               sandbox="allow-scripts"
-              srcDoc={wrapInteractiveHtml(el.content ?? "")}
-              className="h-full w-full border-0 bg-white"
+              srcDoc={(() => {
+                const content = el.content ?? "";
+                const cached = htmlSrcRef.current.get(el.id);
+                if (cached && cached.content === content) return cached.src;
+                const src = wrapInteractiveHtml(content, z);
+                htmlSrcRef.current.set(el.id, { content, src });
+                return src;
+              })()}
+              onLoad={() => postZoomToFrames(camera.zoom)}
+              className="block h-full w-full border-0 bg-white"
               style={{ pointerEvents: htmlLockedId === el.id ? "none" : "auto" }}
             />
           ) : (
-            <Markdown text={el.content ?? ""} className="px-4 py-3 text-[15px] text-[var(--text)]" />
+            <div
+              ref={measureCardBody}
+              data-measure-id={el.id}
+              style={{ fontSize: 15 * z, padding: `${Math.round(12 * z)}px ${Math.round(16 * z)}px` }}
+            >
+              <Markdown text={el.content ?? ""} className="text-[var(--text)]" />
+            </div>
           )}
         </div>
         {isSelected && (
@@ -1266,14 +1625,15 @@ showNotice("截图失败");
     );
   };
 
-  const toolBtn = (t: Tool, label: string, Icon: typeof MousePointer2) => (
+  const toolBtn = (t: Tool, label: string, Icon: typeof MousePointer2, extra = "") => (
     <button
       key={t}
       type="button"
       aria-label={label}
       title={label}
-      onClick={() => setTool(t)}
-      className={`ui-tool ${
+      aria-pressed={tool === t}
+      onClick={() => { setTool(t); setToolMenu(false); }}
+      className={`ui-tool ${extra} ${
         tool === t
           ? "bg-[var(--accent)] text-[var(--on-accent)] shadow"
           : "text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
@@ -1283,16 +1643,16 @@ showNotice("截图失败");
     </button>
   );
 
-  const examples = [
-    "讲正弦函数 y=A·sin(ωx)：做个能拖滑杆改 A 和 ω 的互动演示",
-    "导数的几何意义：做个能拖动切点的互动图，看切线斜率怎么变",
-    "平抛运动：做个能调初速度和高度、点发射看轨迹的模拟",
-    "这道题：已知 f(x)=x³-3x，求单调区间，板书步骤",
+  const examples: [string, string, string][] = [
+    ["正弦函数互动演示", "拖滑杆改 A 和 ω，看图像怎么变", "讲正弦函数 y=A·sin(ωx)：做个能拖滑杆改 A 和 ω 的互动演示"],
+    ["导数与切线斜率", "拖动切点，看 f′(x₀) 正负", "导数的几何意义：做个能拖动切点的互动图，看切线斜率怎么变"],
+    ["平抛运动模拟", "调初速度和高度，发射看轨迹", "平抛运动：做个能调初速度和高度、点发射看轨迹的模拟"],
+    ["板书讲一道题", "f(x)=x³-3x 求单调区间", "这道题：已知 f(x)=x³-3x，求单调区间，板书步骤"],
   ];
 
   return (
     <div className="app-root">
-      <div className="app-shell" data-layout={portraitLayout} style={{ "--chat-size": `${Math.round(chatRatio*100)}%`, "--float-x": `${floatRect.x}px`, "--float-y": `${floatRect.y}px`, "--float-w": `${floatRect.w}px`, "--float-h": `${floatRect.h}px` } as React.CSSProperties}>
+      <div className="app-shell" data-layout={portraitLayout} data-chat-collapsed={chatCollapsed || undefined} data-grip-dragging={gripDragging || undefined} style={{ "--chat-size": `${Math.round(chatRatio*100)}%`, "--float-x": `${floatRect.x}px`, "--float-y": `${floatRect.y}px`, "--float-w": `${floatRect.w}px`, "--float-h": `${floatRect.h}px`, "--chat-occlusion": `${chatOcclusion}px` } as React.CSSProperties}>
         {/* ---------- board pane ---------- */}
         <section className="board-pane" aria-label="白板">
           <div className="board-header">
@@ -1383,23 +1743,24 @@ showNotice("截图失败");
               {toolBtn("pan", "拖动画布", Hand)}
               {toolBtn("pen", "画笔批注", PenLine)}
               {toolBtn("ellipse", "圈一块", Circle)}
-              {toolBtn("rect", "矩形框", Square)}
-              {toolBtn("arrow", "箭头", ArrowUpRight)}
               {toolBtn("text", "写批注文字", Type)}
               {toolBtn("crop", "框选截图问 AI", Crop)}
               {toolBtn("eraser", "橡皮（点元素删除）", Eraser)}
-              <span className="ui-separator" />
+              {toolBtn("rect", "矩形框", Square, "toolbar-secondary")}
+              {toolBtn("arrow", "箭头", ArrowUpRight, "toolbar-secondary")}
+              <span className="ui-separator toolbar-secondary" />
               {COLORS.map((c) => (
                 <button
                   key={c} type="button" aria-label={`批注颜色 ${c}`} title="批注颜色"
+                  aria-pressed={penColor === c}
                   onClick={() => setPenColor(c)}
-                  className={`pen-swatch ${penColor === c ? "is-selected" : ""}`}
+                  className={`pen-swatch toolbar-secondary ${penColor === c ? "is-selected" : ""}`}
                   style={{ background: c, minHeight: 28 }}
                 />
               ))}
-              <span className="mx-1 h-6 w-px shrink-0 bg-[var(--border)]" />
-              <div className="tool-group" role="group" aria-label="图层显示">
-                {([["all", "全部"], ["ai", "只看AI"], ["user", "只看我的"]] as [Layer, string][]).map(([v, label]) => (
+              <span className="ui-separator toolbar-secondary" />
+              <div className="tool-group toolbar-secondary" role="group" aria-label="图层显示">
+                {([["all", "全部"], ["ai", "AI"], ["user", "我的"]] as [Layer, string][]).map(([v, label]) => (
                   <button
                     key={v} type="button" aria-label={`图层：${label}`}
                     onClick={() => setLayer(v)}
@@ -1410,32 +1771,9 @@ aria-pressed={layer === v}
                   </button>
                 ))}
               </div>
-              <span className="mx-1 h-6 w-px shrink-0 bg-[var(--border)]" />
-              <button type="button" aria-label="缩小" className="ui-icon"
-                onClick={() => { const w=boardWrapRef.current; const sx=(w?.clientWidth??800)/2, sy=(w?.clientHeight??600)/2, nz=Math.max(MIN_ZOOM,camera.zoom/1.25), r=nz/camera.zoom; setCamera({zoom:nz,x:sx-(sx-camera.x)*r,y:sy-(sy-camera.y)*r}); }}>
-                <ZoomOut size={17} />
-              </button>
-              <button type="button" aria-label="恢复100%阅读比例" title="恢复100%" className="zoom-value" onClick={()=>{const w=boardWrapRef.current;const sx=(w?.clientWidth??800)/2,sy=(w?.clientHeight??600)/2,r=1/camera.zoom;setCamera({zoom:1,x:sx-(sx-camera.x)*r,y:sy-(sy-camera.y)*r});}}>{Math.round(camera.zoom * 100)}%</button>
-              <button type="button" aria-label="放大" className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 dark:hover:bg-white/10"
-                onClick={() => { const w=boardWrapRef.current; const sx=(w?.clientWidth??800)/2, sy=(w?.clientHeight??600)/2, nz=Math.min(MAX_ZOOM,camera.zoom*1.25), r=nz/camera.zoom; setCamera({zoom:nz,x:sx-(sx-camera.x)*r,y:sy-(sy-camera.y)*r}); }}>
-                <ZoomIn size={17} />
-              </button>
-              <button type="button" aria-label="回到全部内容" title="回到全部内容"
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 dark:hover:bg-white/10"
-                onClick={() => {
-                  if (!elements.length) { setCamera({ ...DEFAULT_CAMERA }); return; }
-                  fitCamera({
-                    x: Math.min(...elements.map((e) => e.x)) - 30,
-                    y: Math.min(...elements.map((e) => e.y)) - 30,
-                    w: Math.max(...elements.map((e) => e.x + e.w)) - Math.min(...elements.map((e) => e.x)) + 60,
-                    h: Math.max(...elements.map((e) => e.y + e.h)) - Math.min(...elements.map((e) => e.y)) + 60,
-                  });
-                }}>
-                <Maximize size={16} />
-              </button>
-              <span className="mx-1 h-6 w-px shrink-0 bg-[var(--border)]" />
+              <span className="ui-separator toolbar-secondary" />
               <button type="button" aria-label="往白板贴图片或文档" title="往白板贴图片/文档"
-                className="ui-action"
+                className="ui-action toolbar-secondary"
                 onClick={() => boardFileRef.current?.click()}>
                 <ImagePlus size={17} /><span className="hidden lg:inline">贴图/文档</span>
               </button>
@@ -1445,26 +1783,27 @@ aria-pressed={layer === v}
                 onChange={(e) => { if (e.target.files) void placeFilesOnBoard(e.target.files); e.target.value = ""; }}
               />
               <button type="button" aria-label="截图整块白板发给 AI" title="截图整板问 AI"
-                className="ui-icon"
+                className="ui-icon toolbar-secondary"
                 onClick={() => void screenshotWholeBoard()}>
                 <CameraIcon size={17} />
               </button>
               <button type="button" aria-label="存入错题本" title="存入错题本"
-                className="flex h-9 shrink-0 items-center gap-1 rounded-lg px-2 text-sm text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+                className="ui-action toolbar-secondary"
                 onClick={() => setPanel("saveMistake")}>
                 <BookmarkPlus size={17} /><span className="hidden lg:inline">存错题</span>
               </button>
               <button type="button" aria-label="导入导出白板" title="导入/导出"
-                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+                className="ui-icon toolbar-secondary"
                 onClick={() => setPanel("transfer")}>
                 <Download size={17} />
               </button>
               <button
                 type="button" aria-label={confirmClear ? "确认清空白板" : "清空白板"}
                 title="清空白板"
-                className={`ui-action ${confirmClear ? "!bg-[var(--red)] font-semibold !text-white" : "ui-danger"}`}
+                className={`ui-action toolbar-secondary ${confirmClear ? "!bg-[var(--red)] font-semibold !text-white" : "ui-danger"}`}
                 onClick={() => {
                   if (confirmClear) {
+                    snapshotForUndo("已清空这块白板");
                     setElements(() => []);
                     setSelectedId(null);
                     setConfirmClear(false);
@@ -1474,6 +1813,12 @@ aria-pressed={layer === v}
                   }
                 }}>
                 <Trash2 size={16} />{confirmClear && "确认清空？"}
+              </button>
+              <button type="button" aria-label="更多工具：颜色、图层与白板操作" title="更多工具"
+                aria-expanded={toolMenu}
+                className="ui-tool toolbar-more-btn"
+                onClick={() => setToolMenu((v) => !v)}>
+                <MoreHorizontal size={19} />
               </button>
             </div>
             {toolbarFade.right && (
@@ -1488,6 +1833,70 @@ aria-pressed={layer === v}
               </button>
             )}
             </div>
+            {toolMenu && (
+              <>
+                <button type="button" aria-label="关闭更多工具" className="menu-backdrop" onClick={() => setToolMenu(false)} />
+                <div className="tool-menu" role="menu" aria-label="更多工具">
+                  <div className="tool-menu-section">
+                    <div className="tool-menu-title">批注颜色</div>
+                    <div className="tool-menu-colors">
+                      {COLORS.map((c) => (
+                        <button key={c} type="button" aria-label={`批注颜色 ${c}`} aria-pressed={penColor === c}
+                          onClick={() => setPenColor(c)}
+                          className={`pen-swatch ${penColor === c ? "is-selected" : ""}`}
+                          style={{ background: c, minHeight: 28 }} />
+                      ))}
+                    </div>
+                  </div>
+                  <div className="tool-menu-section">
+                    <div className="tool-menu-title">更多批注</div>
+                    <div className="tool-menu-grid">
+                      <button type="button" className="tool-menu-item" aria-pressed={tool === "rect"}
+                        onClick={() => { setTool("rect"); setToolMenu(false); }}><Square size={17} />矩形框</button>
+                      <button type="button" className="tool-menu-item" aria-pressed={tool === "arrow"}
+                        onClick={() => { setTool("arrow"); setToolMenu(false); }}><ArrowUpRight size={17} />箭头</button>
+                    </div>
+                  </div>
+                  <div className="tool-menu-section">
+                    <div className="tool-menu-title">图层显示</div>
+                    <div className="tool-group tool-menu-layer" role="group" aria-label="图层显示">
+                      {([["all", "全部"], ["ai", "只看 AI"], ["user", "只看我的"]] as [Layer, string][]).map(([v, label]) => (
+                        <button key={v} type="button" aria-label={`图层：${label}`} aria-pressed={layer === v}
+                          onClick={() => setLayer(v)}
+                          className={layer === v ? "bg-[var(--surface)] font-semibold text-[var(--accent)] shadow-sm" : "text-[var(--dim)]"}>
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                  <div className="tool-menu-section">
+                    <div className="tool-menu-title">白板操作</div>
+                    <div className="tool-menu-grid">
+                      <button type="button" className="tool-menu-item"
+                        onClick={() => { setToolMenu(false); boardFileRef.current?.click(); }}><ImagePlus size={17} />贴图/文档</button>
+                      <button type="button" className="tool-menu-item"
+                        onClick={() => { setToolMenu(false); void screenshotWholeBoard(); }}><CameraIcon size={17} />截图问 AI</button>
+                      <button type="button" className="tool-menu-item"
+                        onClick={() => { setToolMenu(false); setPanel("saveMistake"); }}><BookmarkPlus size={17} />存错题</button>
+                      <button type="button" className="tool-menu-item"
+                        onClick={() => { setToolMenu(false); setPanel("mistakes"); }}><BookOpenCheck size={17} />错题本</button>
+                      <button type="button" className="tool-menu-item"
+                        onClick={() => { setToolMenu(false); setPanel("transfer"); }}><Download size={17} />导入/导出</button>
+                      <button type="button" className={`tool-menu-item is-danger ${confirmClear ? "is-confirm" : ""}`}
+                        onClick={() => {
+                          if (confirmClear) {
+                            snapshotForUndo("已清空这块白板");
+                            setElements(() => []); setSelectedId(null); setConfirmClear(false); setToolMenu(false);
+                          } else {
+                            setConfirmClear(true);
+                            window.setTimeout(() => setConfirmClear(false), 3000);
+                          }
+                        }}><Trash2 size={17} />{confirmClear ? "确认清空？" : "清空白板"}</button>
+                    </div>
+                  </div>
+                </div>
+              </>
+            )}
           </div>
 
           {/* canvas */}
@@ -1518,17 +1927,24 @@ aria-pressed={layer === v}
           >
             <div
               className="absolute top-0 left-0 h-0 w-0"
-              style={{ transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})`, transformOrigin: "0 0" }}
+              style={{ transform: `translate(${Math.round(camera.x)}px, ${Math.round(camera.y)}px)` }}
             >
               {visibleElements.filter((e) => e.type !== "shape" && e.type !== "path").map(renderCard)}
-              <svg className="pointer-events-none absolute top-0 left-0 z-[2] overflow-visible" width={1} height={1} aria-hidden>
+              <svg
+                className="pointer-events-none absolute top-0 left-0 z-[2] overflow-visible"
+                width={1} height={1} aria-hidden
+                style={{ transform: `scale(${camera.zoom})`, transformOrigin: "0 0" }}
+              >
                 {visibleElements.filter((e) => e.type === "shape" || e.type === "path").map(renderShape)}
                 {draft && renderShape(draft)}
               </svg>
               {cropRect && (
                 <div
                   className="pointer-events-none absolute rounded border-2 border-dashed border-[var(--red)] bg-[var(--red)]/10"
-                  style={{ left: cropRect.x, top: cropRect.y, width: cropRect.w, height: cropRect.h }}
+                  style={{
+                    left: Math.round(cropRect.x * camera.zoom), top: Math.round(cropRect.y * camera.zoom),
+                    width: Math.round(cropRect.w * camera.zoom), height: Math.round(cropRect.h * camera.zoom),
+                  }}
                 />
               )}
             </div>
@@ -1538,35 +1954,74 @@ aria-pressed={layer === v}
                 <GraduationCap size={38} strokeWidth={1.6} />
                 <p className="empty-title">从这里开始学习</p>
                 <p className="empty-description">
-                  在右边问 AI 一道题、拍张错题发过去，它会在这块白板上板书、红笔批注，还会做能拖滑杆、点选、模拟的互动演示，让你动手试着理解。
-                  你也能用画笔圈住没看懂的地方问它。
+                  问一道题或拍张错题发过去，AI 会在白板上板书、批注，还能做可拖滑杆的互动演示。你也可以圈住没看懂的地方问它。
                 </p>
                 <div className="empty-suggestions">
-                  {examples.map((ex) => (
+                  {examples.map(([label, desc, prompt]) => (
                     <button
-                      key={ex} type="button"
+                      key={label} type="button"
                       className="empty-suggestion"
-                      onClick={() => { openChat(); void sendMessage(ex, { keepInput: true }); }}
+                      aria-label={`试试：${label}`}
+                      onClick={() => { openChat(); void sendMessage(prompt, { keepInput: true }); }}
                     >
-                      {ex}
+                      <span className="empty-suggestion-label">{label}</span>
+                      <span className="empty-suggestion-desc">{desc}</span>
                     </button>
                   ))}
                 </div>
               </div>
             )}
 
+            <div className="zoom-dock" onPointerDown={(e) => e.stopPropagation()}>
+              <button type="button" aria-label="缩小" className="zoom-dock-btn"
+                onClick={() => { const w=boardWrapRef.current; const sx=(w?.clientWidth??800)/2, sy=(w?.clientHeight??600)/2, nz=Math.max(MIN_ZOOM,camera.zoom/1.25), r=nz/camera.zoom; setCamera({zoom:nz,x:sx-(sx-camera.x)*r,y:sy-(sy-camera.y)*r}); }}>
+                <ZoomOut size={16} />
+              </button>
+              <button type="button" aria-label="恢复100%阅读比例" title="恢复100%" className="zoom-value"
+                onClick={()=>{const w=boardWrapRef.current;const sx=(w?.clientWidth??800)/2,sy=(w?.clientHeight??600)/2,r=1/camera.zoom;setCamera({zoom:1,x:sx-(sx-camera.x)*r,y:sy-(sy-camera.y)*r});}}>
+                {Math.round(camera.zoom * 100)}%
+              </button>
+              <button type="button" aria-label="放大" className="zoom-dock-btn"
+                onClick={() => { const w=boardWrapRef.current; const sx=(w?.clientWidth??800)/2, sy=(w?.clientHeight??600)/2, nz=Math.min(MAX_ZOOM,camera.zoom*1.25), r=nz/camera.zoom; setCamera({zoom:nz,x:sx-(sx-camera.x)*r,y:sy-(sy-camera.y)*r}); }}>
+                <ZoomIn size={16} />
+              </button>
+              <span className="zoom-dock-divider" aria-hidden="true" />
+              <button type="button" aria-label="回到全部内容" title="回到全部内容" className="zoom-dock-btn"
+                onClick={() => {
+                  if (!elements.length) { setCamera({ ...DEFAULT_CAMERA }); return; }
+                  fitCamera({
+                    x: Math.min(...elements.map((e) => e.x)) - 30,
+                    y: Math.min(...elements.map((e) => e.y)) - 30,
+                    w: Math.max(...elements.map((e) => e.x + e.w)) - Math.min(...elements.map((e) => e.x)) + 60,
+                    h: Math.max(...elements.map((e) => e.y + e.h)) - Math.min(...elements.map((e) => e.y)) + 60,
+                  });
+                }}>
+                <Scan size={16} />
+              </button>
+            </div>
+
             {selected && (
               <div onPointerDown={(e)=>e.stopPropagation()} className="selection-bar">
-                <span className="pl-2 text-xs font-medium text-[var(--dim)]">
+                <span className="selection-label">
                   {selected.author === "user" ? "我" : "AI"}的{selected.type === "shape" || selected.type === "path" ? "批注" : "内容"}
                 </span>
                 <button type="button" onClick={askAboutSelected}
-                  className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-xl bg-[var(--red)] px-3 text-sm font-medium text-white">
+                  className="selection-primary">
                   <Sparkles size={14} /> 问 AI 这里
                 </button>
-                <button type="button" aria-label="删除选中元素"
+                <button type="button" aria-label="编辑选中内容" title="编辑内容"
+                  className="selection-action"
+                  onClick={() => openEditor(selected)}>
+                  <Pencil size={14} /> 编辑
+                </button>
+                <button type="button" aria-label="复制一份" title="复制一份"
+                  className="ui-icon"
+                  onClick={() => duplicateElement(selected)}>
+                  <Copy size={15} />
+                </button>
+                <button type="button" aria-label="删除选中元素" title="删除（可撤销）"
                   className="ui-icon ui-danger"
-                  onClick={() => { setElements((els) => els.filter((x) => x.id !== selected.id)); setSelectedId(null); }}>
+                  onClick={() => deleteElement(selected)}>
                   <Trash2 size={15} />
                 </button>
               </div>
@@ -1576,12 +2031,13 @@ aria-pressed={layer === v}
 
         {/* ---------- chat pane ---------- */}
         <section
+          ref={chatPaneRef}
           className={`chat-pane ${visibleChat ? "" : "chat-closed"}`}
 data-layout={effectiveLayout}
           aria-label="AI 对话区"
         >
           <div className="float-bar"><div className="float-drag" onPointerDown={dragFloat("move")}><MessageSquareText size={16}/> AI 对话小窗（拖动移动）</div><button type="button" aria-label="最小化小窗" className="ui-icon" onClick={()=>setFloatMin(true)}><Minimize size={17}/></button><div className="float-resize" aria-label="拖动缩放小窗" onPointerDown={dragFloat("resize")}>↘</div></div>
-          <div className="chat-grip" role="button" aria-label="拖动调整对话高度" onPointerDown={(e)=>{const y0=e.clientY,r0=chatRatio;const mv=(ev:PointerEvent)=>setChatRatio(Math.min(.75,Math.max(.22,r0+(y0-ev.clientY)/window.innerHeight)));const up=()=>{window.removeEventListener("pointermove",mv);window.removeEventListener("pointerup",up);setChatRatio((r)=>[0.28,0.42,0.65].reduce((a,b)=>Math.abs(b-r)<Math.abs(a-r)?b:a));};window.addEventListener("pointermove",mv);window.addEventListener("pointerup",up);}} />
+          <div className="chat-grip" role="button" aria-label="拖动调整对话高度，拖到最下收起不挡白板，双击展开或收起" title="拖动调整高度，拖到最下收起；双击展开/收起" onDoubleClick={()=>setChatRatio((r)=>r<=0.02?0.42:r>0.53?0.42:0.65)} onPointerDown={(e)=>{e.preventDefault();const y0=e.clientY,r0=chatRatio;let moved=false;setGripDragging(true);const mv=(ev:PointerEvent)=>{if(Math.abs(ev.clientY-y0)>3)moved=true;setChatRatio(Math.min(.8,Math.max(0,r0+(y0-ev.clientY)/window.innerHeight)));};const up=()=>{window.removeEventListener("pointermove",mv);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",up);setGripDragging(false);if(moved)setChatRatio((r)=>{if(r<0.14)return 0;const stop=[0.28,0.42,0.65].find((x)=>Math.abs(x-r)<0.035);return stop??r;});};window.addEventListener("pointermove",mv);window.addEventListener("pointerup",up);window.addEventListener("pointercancel",up);}}><span className="chat-grip-label">对话已收起 · 上拉展开</span></div>
           <div className="chat-header">
             <button type="button" aria-label="历史会话" title="历史会话"
               className="ui-icon"
@@ -1591,11 +2047,11 @@ data-layout={effectiveLayout}
             <div className="chat-heading">
               <div className="chat-title">{sessionTitle}</div>
               <div className="chat-subtitle">
-                {settings.mode === "custom" ? `自定义 API · ${settings.model || "未填模型"}` : "内置模型"} · 白板「{board?.name ?? ""}」
+                {settings.mode === "custom" ? `自定义 API · ${settings.model || "未填模型"}` : "内置模型"}
               </div>
             </div>
             <button type="button" aria-label="新会话" title="新会话"
-              className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+              className="ui-icon"
               onClick={() => createSession.mutate()}>
               <Plus size={18} />
             </button>
@@ -1603,7 +2059,7 @@ data-layout={effectiveLayout}
               type="button"
               aria-label={settings.autoSpeak ? "关闭 AI 自动朗读" : "开启 AI 自动朗读"}
               title={settings.autoSpeak ? "自动朗读：开" : "自动朗读：关"}
-              className="ui-icon"
+              className="ui-icon chat-header-optional"
 aria-pressed={settings.autoSpeak}
               onClick={() => {
                 const next = !settings.autoSpeak;
@@ -1621,12 +2077,12 @@ aria-pressed={settings.autoSpeak}
               </button>
             )}
             <button type="button" aria-label="错题本" title="错题本"
-              className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+              className="ui-icon chat-header-optional"
               onClick={() => setPanel("mistakes")}>
               <BookOpenCheck size={18} />
             </button>
             <button type="button" aria-label="设置（自定义 API 与语音）" title="设置"
-              className="flex h-9 w-9 items-center justify-center rounded-lg text-[var(--dim)] hover:bg-black/5 hover:text-[var(--text)] dark:hover:bg-white/10"
+              className="ui-icon"
               onClick={() => setPanel("settings")}>
               <Settings size={18} />
             </button>
@@ -1663,21 +2119,39 @@ className={`message-bubble ${
                   ) : (
                     <div className="whitespace-pre-wrap break-words">{m.content}</div>
                   )}
-                  {m.role === "assistant" && (
+                  <div className={`message-actions ${m.role === "user" ? "is-user" : ""}`}>
                     <button
-                      type="button" aria-label="朗读这条回复"
+                      type="button" aria-label="复制这条消息"
                       className="message-action"
-                      onClick={() => speak(m.content)}>
-                      <Play size={12} /> 朗读
+                      onClick={() => {
+                        void copyText(m.content).then((ok) => {
+                          if (ok) {
+                            setCopiedId(m.id);
+                            window.setTimeout(() => setCopiedId((c) => (c === m.id ? null : c)), 1600);
+                          } else {
+                            showNotice("复制失败，长按文字手动选一下");
+                          }
+                        });
+                      }}>
+                      {copiedId === m.id ? <Check size={12} /> : <Copy size={12} />}
+                      {copiedId === m.id ? "已复制" : "复制"}
                     </button>
-                  )}
+                    {m.role === "assistant" && (
+                      <button
+                        type="button" aria-label="朗读这条回复"
+                        className="message-action"
+                        onClick={() => speak(m.content)}>
+                        <Play size={12} /> 朗读
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
             ))}
             {thinking && (
               <div className="flex justify-start">
                 <div className="thinking-status">
-                  老师在白板上写
+                  {thinkingLabel}
                   {[0, 1, 2].map((i) => (
                     <span key={i} className="thinking-dot inline-block h-1.5 w-1.5 rounded-full bg-[var(--accent)]" style={{ animationDelay: `${i * 0.18}s` }} />
                   ))}
@@ -1687,35 +2161,35 @@ className={`message-bubble ${
           </div>
 
           <div className="chat-composer">
-            <div className="mb-2 flex flex-wrap gap-1.5">
+            <div className="composer-actions">
               {!quizAnswering ? (
-                <button type="button" onClick={startQuiz} disabled={thinking}
+                <button type="button" aria-label="出同类题" onClick={startQuiz} disabled={thinking}
                   className="composer-chip">
-                  <GraduationCap size={15} /> 出同类题
+                  <GraduationCap size={15} /> 出题
                 </button>
               ) : (
                 <button type="button" onClick={() => void submitQuiz()} disabled={thinking}
-                  className="inline-flex min-h-10 shrink-0 items-center gap-1.5 rounded-xl bg-[var(--red)] px-3 text-sm font-medium whitespace-nowrap text-white disabled:opacity-50">
+                  className="quiz-submit">
                   <ClipboardCheck size={15} /> 交卷批改（在白板上作答）
                 </button>
               )}
               <button type="button" disabled={thinking}
                 className="composer-chip"
-                onClick={() => void sendMessage("把刚才讲的整理成思维导图放到白板上", { keepInput: true })}>
-                整理思维导图
+                aria-label="整理思维导图" onClick={() => void sendMessage("把刚才讲的整理成思维导图放到白板上", { keepInput: true })}>
+                思维导图
               </button>
-              <button type="button" disabled={thinking}
-                className="composer-chip"
+              <button type="button" disabled={thinking} aria-label="做成互动演示"
+                className="composer-chip chip-primary"
                 onClick={() => void sendMessage("把刚才讲的内容做成互动 HTML 演示放到白板上：能拖滑杆/拖拽/点选，带即时反馈、数值读数和一个引导问题，让我动手试着理解，不要只贴静态图。先抛一个预测问题让我猜，再让我操作验证。", { keepInput: true })}>
-                <MousePointerClick size={15} /> 做成互动演示
+                <MousePointerClick size={15} /> 互动演示
               </button>
-              <button type="button" disabled={thinking}
+              <button type="button" disabled={thinking} aria-label="互动小测验"
                 className="composer-chip"
                 onClick={() => void sendMessage("根据刚才讲的内容，出 3 道互动小测验做成 HTML 组件放到白板上：点选项立刻判对错并给一句解释，能重试，最后显示得分。", { keepInput: true })}>
-                互动小测验
+                小测验
               </button>
               <button type="button" disabled={thinking}
-                className="rounded-full border border-[var(--border)] px-3 py-1.5 text-sm hover:border-[var(--accent)] disabled:opacity-50"
+                className="composer-chip"
                 onClick={() => void sendMessage("换个更通俗的讲法，再讲一遍刚才的", { keepInput: true })}>
                 换个讲法
               </button>
@@ -1767,17 +2241,21 @@ className={`message-bubble ${
                 onChange={(e) => { if (e.target.files) void addChatFiles(e.target.files); e.target.value = ""; }}
               />
               <textarea
+                ref={composerRef}
                 aria-label="向 AI 提问"
                 value={input}
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  // Desktop: Enter sends. Phone: Enter is a newline —
+                  // sending is the button's job, no accidental submits.
+                  const coarse = window.matchMedia("(pointer: coarse)").matches && window.innerWidth < 700;
+                  if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing && !coarse) {
                     e.preventDefault();
                     void sendMessage(input);
                   }
                 }}
-                placeholder="问一道题，或说说哪一步没懂…"
-                rows={2}
+                placeholder="问一道题，或说哪步没懂…"
+                rows={1}
                 className="composer-input"
               />
               <button
@@ -1801,21 +2279,120 @@ className={`message-bubble ${
       {portraitLayout==="floating"&&floatMin&&<button type="button" aria-label="打开对话小窗" className="float-bubble" style={{left:floatRect.x,top:floatRect.y,display:"grid",position:"fixed"}} onClick={()=>setFloatMin(false)}><MessageSquareText size={24}/>{thinking&&<span className="activity-dot"/>}</button>}
       {/* mobile portrait tabs */}
       <nav className="mobile-tabs" aria-label="白板与对话排版"><div className="dock-inner">
-        <button type="button" className="dock-button" data-active={tab==="board"&&!chatOpen} onClick={()=>{setChatOpen(false);setTab("board");}}>白板</button>
-        <button type="button" className="dock-button dock-chat" data-active={chatOpen} onClick={openChat}>对话{thinking&&<span className="activity-dot"/>}</button>
-        <button type="button" className="dock-button dock-layout" aria-expanded={layoutMenu} onClick={()=>setLayoutMenu(!layoutMenu)}><LayoutGrid size={17}/>排版·{LAYOUTS.find(l=>l[0]===portraitLayout)?.[1]}⌃</button>
+        <button type="button" className="dock-button" data-active={tab==="board"&&(!chatOpen||chatCollapsed)} onClick={()=>{setChatOpen(false);setTab("board");}}>白板</button>
+        <button type="button" className="dock-button dock-chat" data-active={chatOpen&&!chatCollapsed} onClick={openChat}>对话{thinking&&<span className="activity-dot"/>}</button>
+        <span className="dock-divider" aria-hidden="true" />
+        <button type="button" className="dock-button dock-layout" aria-expanded={layoutMenu} aria-label={`排版，当前${LAYOUTS.find(l=>l[0]===portraitLayout)?.[1] ?? ""}`} title={`排版 · ${LAYOUTS.find(l=>l[0]===portraitLayout)?.[1] ?? ""}`} onClick={()=>setLayoutMenu(!layoutMenu)}><LayoutGrid size={15}/>排版<ChevronUp size={13} className="dock-chevron"/></button>
         <button type="button" className="dock-button dock-utility" aria-label={isFullscreen?"退出全屏":"全屏"} title={isFullscreen?"退出全屏":"全屏"} onClick={()=>void toggleFullscreen()}>{isFullscreen?<Minimize size={18}/>:<Maximize size={18}/>}</button>
-        {layoutMenu&&<div className="layout-popover"><div className="layout-popover-header">选择排版</div><div className="layout-list">
-          {LAYOUTS.map(([v,label,desc])=>(
-            <button key={v} type="button" className="layout-option" data-active={portraitLayout===v} onClick={()=>{setPortraitLayout(v);setLayoutMenu(false);openChat();}}>
-              <span className="layout-option-text"><span className="layout-label">{label}</span><span className="layout-description">{desc}</span></span>{portraitLayout===v&&<Check size={17}/>}
-            </button>))}
-        </div></div>}
+        {layoutMenu&&<>
+          <button type="button" aria-label="关闭排版菜单" className="menu-backdrop" onClick={()=>setLayoutMenu(false)} />
+          <div className="layout-popover" role="menu" aria-label="选择排版">
+            <div className="layout-popover-header"><strong>选择排版</strong><span className="layout-current">当前 · {LAYOUTS.find(l=>l[0]===portraitLayout)?.[1]}</span></div>
+            <div className="layout-list">
+              {LAYOUTS.map(([v,label,desc])=>(
+                <button key={v} type="button" className="layout-option" data-selected={portraitLayout===v} aria-pressed={portraitLayout===v}
+                  onClick={()=>{setPortraitLayout(v);setLayoutMenu(false);openChat();}}>
+                  <span className="layout-preview" data-kind={v} aria-hidden="true" />
+                  <span className="layout-option-text">
+                    <span className="layout-label">{label}{(v==="drawer"||v==="columns")&&<span className="layout-badge">{v==="drawer"?"手机推荐":"电脑推荐"}</span>}</span>
+                    <span className="layout-description">{desc}</span>
+                  </span>
+                  {portraitLayout===v&&<Check size={17} className="layout-check"/>}
+                </button>))}
+            </div>
+            <div className="layout-footer">选好的排版会记住；抽屉和分屏的把手可拖动，拖到最下收起不挡白板。</div>
+          </div>
+        </>}
       </div></nav>
+
+      {undoSnapshot && (
+        <div role="status" className="undo-bar">
+          <span className="undo-label">{undoSnapshot.label}</span>
+          <button type="button" className="undo-action"
+            onClick={() => {
+              updateBoard(undoSnapshot.boardId, (b) => ({ ...b, elements: undoSnapshot.elements }));
+              setUndoSnapshot(null);
+              showNotice("已撤销");
+            }}>
+            撤销
+          </button>
+          <button type="button" aria-label="关闭撤销提示" className="undo-close" onClick={() => setUndoSnapshot(null)}>
+            <X size={15} />
+          </button>
+        </div>
+      )}
 
       {notice && (
         <div role="status" className="app-notice">
           {notice}
+        </div>
+      )}
+
+      {editDraft && (
+        <div className="dialog-backdrop" role="dialog" aria-modal="true" aria-label="编辑白板内容">
+          <div className="settings-dialog edit-dialog">
+            <div className="settings-heading">
+              <h2 className="settings-title">编辑{editDraft.type === "html" ? "互动组件" : editDraft.type === "shape" || editDraft.type === "path" ? "批注" : "内容"}</h2>
+              <button type="button" aria-label="关闭编辑" className="ui-icon" onClick={() => setEditDraft(null)}>
+                <X size={18} />
+              </button>
+            </div>
+            <div className="edit-fields">
+              {editDraft.type !== "shape" && editDraft.type !== "path" && editDraft.type !== "text" && (
+                <label className="edit-field">
+                  <span>标题</span>
+                  <input aria-label="卡片标题" value={editDraft.title} maxLength={120}
+                    onChange={(e) => setEditDraft({ ...editDraft, title: e.target.value })}
+                    className="ui-input w-full" />
+                </label>
+              )}
+              {(editDraft.type === "markdown" || editDraft.type === "document" || editDraft.type === "html" || editDraft.type === "text") && (
+                <label className="edit-field">
+                  <span>{editDraft.type === "html" ? "互动组件 HTML（保存后立即生效）" : editDraft.type === "text" ? "便签文字" : "内容（Markdown，公式用 $...$）"}</span>
+                  <textarea aria-label="编辑内容" value={editDraft.content}
+                    rows={editDraft.type === "html" ? 12 : 10}
+                    onChange={(e) => setEditDraft({ ...editDraft, content: e.target.value })}
+                    className={`edit-textarea ${editDraft.type === "html" ? "is-code" : ""}`} />
+                </label>
+              )}
+              {(editDraft.type === "shape" || editDraft.type === "path") && (
+                <label className="edit-field">
+                  <span>批注小字</span>
+                  <input aria-label="批注小字" value={editDraft.label} maxLength={200}
+                    onChange={(e) => setEditDraft({ ...editDraft, label: e.target.value })}
+                    className="ui-input w-full" placeholder="比如：这一步用了换元" />
+                </label>
+              )}
+              {(editDraft.type === "text" || editDraft.type === "shape" || editDraft.type === "path") && (
+                <div className="edit-field">
+                  <span>颜色</span>
+                  <div className="tool-menu-colors">
+                    {COLORS.map((c) => (
+                      <button key={c} type="button" aria-label={`颜色 ${c}`} aria-pressed={editDraft.color === c}
+                        onClick={() => setEditDraft({ ...editDraft, color: c })}
+                        className={`pen-swatch ${editDraft.color === c ? "is-selected" : ""}`}
+                        style={{ background: c, minHeight: 28 }} />
+                    ))}
+                  </div>
+                </div>
+              )}
+              {editDraft.type === "image" && (
+                <p className="edit-note">图片本身不能改，可以改标题、拖动位置、拉右下角改大小，或删除后重新贴一张。</p>
+              )}
+            </div>
+            <div className="edit-actions">
+              <button type="button" className="edit-delete"
+                onClick={() => {
+                  const target = elements.find((e) => e.id === editDraft.id);
+                  if (target) deleteElement(target);
+                }}>
+                <Trash2 size={15} /> 删除
+              </button>
+              <span className="edit-actions-spacer" />
+              <button type="button" className="ui-action" onClick={() => setEditDraft(null)}>取消</button>
+              <button type="button" className="ui-action ui-primary edit-save" onClick={saveEditor}>保存修改</button>
+            </div>
+          </div>
         </div>
       )}
 
@@ -1918,7 +2495,7 @@ className={`message-bubble ${
                   <div className="settings-install-icon"><Smartphone size={20}/></div>
                   <div className="min-w-0 flex-1"><div className="font-semibold">下载 App / 安装到桌面</div>
                   <div className="text-[var(--dim)]">{installPrompt?"装成 App，打开更快，也能离线看白板":"iPhone/iPad：Safari 分享 → 添加到主屏幕；安卓：浏览器菜单 → 安装应用"}</div></div>
-                  {installPrompt&&<button type="button" className="ui-primary" onClick={async()=>{await installPrompt.prompt();setInstallPrompt(null);}}>安装</button>}
+                  {installPrompt?<button type="button" className="ui-primary" onClick={async()=>{await installPrompt.prompt();setInstallPrompt(null);}}>安装</button>:<a className="ui-primary shrink-0 rounded-xl px-3 py-2.5 text-sm font-semibold whitespace-nowrap" href="https://board.slpd.club/" target="_blank" rel="noreferrer">打开网页版安装</a>}
                 </div>
               </div>
             )}

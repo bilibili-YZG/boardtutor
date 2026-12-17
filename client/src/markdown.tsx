@@ -8,7 +8,7 @@ import "katex/dist/katex.min.css";
 function Tex({ src, display }: { src: string; display?: boolean }) {
   let html = "";
   try {
-    html = katex.renderToString(src.slice(0,4000), { displayMode: !!display, throwOnError: false, strict: false, trust: false, maxExpand: 200 });
+    html = katex.renderToString(src.slice(0, 4000), { displayMode: !!display, throwOnError: false, strict: false, trust: false, maxExpand: 200 });
   } catch {
     return <span className="font-serif italic">{renderTex(src)}</span>;
   }

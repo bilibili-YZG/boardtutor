@@ -154,6 +154,18 @@ export function App() {
   const [chatRatio, setChatRatio] = useState(()=>{try{return Number(localStorage.getItem("aizhu-chat-ratio"))||0.42;}catch{return 0.42;}});
   const [chatOpen, setChatOpen] = useState(true);
   const [gripDragging, setGripDragging] = useState(false);
+  // 左右分栏时对话宽度可拖：null = 用 CSS 默认 clamp，拖过后记住像素宽
+  const [chatWidth, setChatWidth] = useState<number | null>(() => { try { const v = Number(localStorage.getItem("aizhu-chat-width")); return v >= 200 ? v : null; } catch { return null; } });
+  const [colDragging, setColDragging] = useState(false);
+  const [chatMin, setChatMin] = useState(() => { try { return localStorage.getItem("aizhu-chat-min") === "1"; } catch { return false; } });
+  useEffect(() => { try { localStorage.setItem("aizhu-chat-min", chatMin ? "1" : "0"); } catch { /* ignore */ } }, [chatMin]);
+  const [winW, setWinW] = useState(() => window.innerWidth);
+  useEffect(() => { const f = () => setWinW(window.innerWidth); window.addEventListener("resize", f); return () => window.removeEventListener("resize", f); }, []);
+  useEffect(() => { try { if (chatWidth == null) localStorage.removeItem("aizhu-chat-width"); else localStorage.setItem("aizhu-chat-width", String(chatWidth)); } catch { /* ignore */ } }, [chatWidth]);
+  // 上限：能拖宽到接近全屏，只留一条白板边和分隔条能拖回来；
+  // 默认宽仍是 CSS clamp，不拖就不会挡白板
+  const chatWidthMax = Math.round(Math.max(300, winW - 56));
+  const chatWidthEff = chatWidth == null ? null : Math.min(chatWidthMax, Math.max(120, chatWidth));
   const [layoutMenu, setLayoutMenu] = useState(false);
   const [toolMenu, setToolMenu] = useState(false);
   const [chatOcclusion, setChatOcclusion] = useState(0);
@@ -208,10 +220,45 @@ export function App() {
     }catch{setImmersive(true);}
   },[immersive]);
   const chatCollapsed = chatRatio <= 0.02;
-  const openChat=useCallback(()=>{setChatOpen(true);setFloatMin(false);setTab("chat");setChatRatio((r)=>(r<0.2?0.42:r));},[]);
+  const openChat=useCallback(()=>{setChatOpen(true);setFloatMin(false);setChatMin(false);setTab("chat");setChatRatio((r)=>(r<0.2?0.42:r));},[]);
   const effectiveLayout = portraitLayout;
   const visibleChat = chatOpen && !(portraitLayout==="floating" && floatMin);
   const dragFloat=(mode:"move"|"resize")=>(e:React.PointerEvent)=>{e.preventDefault();const x0=e.clientX,y0=e.clientY,r0={...floatRect};const mv=(ev:PointerEvent)=>{if(mode==="move")setFloatRect({x:Math.max(0,Math.min(innerWidth-80,r0.x+ev.clientX-x0)),y:Math.max(0,Math.min(innerHeight-80,r0.y+ev.clientY-y0)),w:r0.w,h:r0.h});else setFloatRect({x:r0.x,y:r0.y,w:Math.max(260,Math.min(innerWidth-r0.x,r0.w+ev.clientX-x0)),h:Math.max(300,Math.min(innerHeight-r0.y,r0.h+ev.clientY-y0))});};const up=()=>{removeEventListener("pointermove",mv);removeEventListener("pointerup",up);};addEventListener("pointermove",mv);addEventListener("pointerup",up);};
+  // 左右分栏分隔条：对话在右，往左拖变宽（可接近全屏）、
+  // 往右拖变窄，拖到很窄松手收成一条，点窄条恢复
+  const dividerTapRef = useRef(0);
+  const gripTapRef = useRef(0);
+  const dragChatWidth = (e: React.PointerEvent) => {
+    e.preventDefault();
+    const x0 = e.clientX;
+    const w0 = chatPaneRef.current?.getBoundingClientRect().width ?? chatWidthEff ?? 360;
+    let lastW = w0;
+    setColDragging(true);
+    const mv = (ev: PointerEvent) => { lastW = Math.round(Math.min(chatWidthMax, Math.max(120, w0 + (x0 - ev.clientX)))); setChatWidth(lastW); };
+    const up = () => {
+      window.removeEventListener("pointermove", mv); window.removeEventListener("pointerup", up); window.removeEventListener("pointercancel", up);
+      setColDragging(false);
+      if (Math.abs(lastW - w0) < 4) {
+        const now = Date.now();
+        if (now - dividerTapRef.current < 400) { dividerTapRef.current = 0; setChatWidth(null); setChatMin(false); return; }
+        dividerTapRef.current = now;
+      }
+      if (lastW < 175) { setChatWidth(Math.round(Math.min(Math.max(300, w0), Math.max(360, window.innerWidth * 0.55)))); setChatMin(true); }
+    };
+    window.addEventListener("pointermove", mv);
+    window.addEventListener("pointerup", up);
+    window.addEventListener("pointercancel", up);
+  };
+  // 悬浮小窗一键展开接近全屏 / 还原
+  const floatPrevRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
+  const [floatFull, setFloatFull] = useState(false);
+  const toggleFloatFull = () => {
+    const shell = chatPaneRef.current?.parentElement;
+    const sw = shell?.clientWidth ?? window.innerWidth;
+    const sh = shell?.clientHeight ?? window.innerHeight;
+    if (floatFull && floatPrevRef.current) { setFloatRect(floatPrevRef.current); setFloatFull(false); }
+    else { floatPrevRef.current = { ...floatRect }; setFloatRect({ x: 8, y: 8, w: sw - 16, h: sh - 16 }); setFloatFull(true); }
+  };
   const [panel, setPanel] = useState<Panel>(null);
   const [notice, setNotice] = useState("");
 
@@ -1710,7 +1757,7 @@ showNotice("截图失败");
 
   return (
     <div className={`app-root${immersive ? " is-immersive" : ""}`}>
-      <div className="app-shell" data-layout={portraitLayout} data-chat-collapsed={chatCollapsed || undefined} data-grip-dragging={gripDragging || undefined} style={{ "--chat-size": `${Math.round(chatRatio*100)}%`, "--float-x": `${floatRect.x}px`, "--float-y": `${floatRect.y}px`, "--float-w": `${floatRect.w}px`, "--float-h": `${floatRect.h}px`, "--chat-occlusion": `${chatOcclusion}px` } as React.CSSProperties}>
+      <div className="app-shell" data-layout={portraitLayout} data-chat-collapsed={chatCollapsed || undefined} data-grip-dragging={gripDragging || undefined} data-col-dragging={colDragging || undefined} data-chat-full={chatRatio >= 0.9 || undefined} data-chat-min={(portraitLayout === "columns" && chatMin) || undefined} style={{ "--chat-size": `${Math.round(chatRatio*100)}%`, "--float-x": `${floatRect.x}px`, "--float-y": `${floatRect.y}px`, "--float-w": `${floatRect.w}px`, "--float-h": `${floatRect.h}px`, "--chat-occlusion": `${chatOcclusion}px`, ...(portraitLayout === "columns" && chatMin ? { "--chat-width": "52px" } : portraitLayout === "columns" && chatWidthEff != null ? { "--chat-width": `${chatWidthEff}px` } : {}) } as React.CSSProperties}>
         {/* ---------- board pane ---------- */}
         <section className="board-pane" aria-label="白板">
           <div className="board-header">
@@ -2087,6 +2134,27 @@ aria-pressed={layer === v}
           </div>
         </section>
 
+        {/* 左右分栏：拖动调对话宽度，双击恢复默认 */}
+        {portraitLayout === "columns" && visibleChat && !chatMin && (
+          <div
+            className="chat-resize-divider"
+            role="separator"
+            aria-orientation="vertical"
+            aria-label="拖动调整对话宽度，拖到最窄收起，拖宽接近全屏，双击恢复默认"
+            title="拖动调整对话宽度，拖到最窄收起，拖宽接近全屏，双击恢复默认"
+            tabIndex={0}
+            onPointerDown={dragChatWidth}
+            onKeyDown={(e) => {
+              if (e.key !== "ArrowLeft" && e.key !== "ArrowRight") return;
+              e.preventDefault();
+              const cur = chatPaneRef.current?.getBoundingClientRect().width ?? chatWidthEff ?? 360;
+              const next = Math.round(Math.min(chatWidthMax, Math.max(120, cur + (e.key === "ArrowLeft" ? 16 : -16))));
+              if (next < 175) { setChatWidth(Math.round(Math.min(Math.max(300, cur), Math.max(360, window.innerWidth * 0.55)))); setChatMin(true); }
+              else setChatWidth(next);
+            }}
+          />
+        )}
+
         {/* ---------- chat pane ---------- */}
         <section
           ref={chatPaneRef}
@@ -2094,8 +2162,15 @@ aria-pressed={layer === v}
 data-layout={effectiveLayout}
           aria-label="AI 对话区"
         >
-          <div className="float-bar"><div className="float-drag" onPointerDown={dragFloat("move")}><MessageSquareText size={16}/> AI 对话小窗（拖动移动）</div><button type="button" aria-label="最小化小窗" className="ui-icon" onClick={()=>setFloatMin(true)}><Minimize size={17}/></button><div className="float-resize" aria-label="拖动缩放小窗" onPointerDown={dragFloat("resize")}>↘</div></div>
-          <div className="chat-grip" role="button" aria-label="拖动调整对话高度，拖到最下收起不挡白板，双击展开或收起" title="拖动调整高度，拖到最下收起；双击展开/收起" onDoubleClick={()=>setChatRatio((r)=>r<=0.02?0.42:r>0.53?0.42:0.65)} onPointerDown={(e)=>{e.preventDefault();const y0=e.clientY,r0=chatRatio;let moved=false;setGripDragging(true);const mv=(ev:PointerEvent)=>{if(Math.abs(ev.clientY-y0)>3)moved=true;setChatRatio(Math.min(.8,Math.max(0,r0+(y0-ev.clientY)/window.innerHeight)));};const up=()=>{window.removeEventListener("pointermove",mv);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",up);setGripDragging(false);if(moved)setChatRatio((r)=>{if(r<0.14)return 0;const stop=[0.28,0.42,0.65].find((x)=>Math.abs(x-r)<0.035);return stop??r;});};window.addEventListener("pointermove",mv);window.addEventListener("pointerup",up);window.addEventListener("pointercancel",up);}}><span className="chat-grip-label">对话已收起 · 上拉展开</span></div>
+          {portraitLayout === "columns" && chatMin && (
+            <button type="button" className="chat-min-expand" aria-label="展开对话" title="展开对话" onClick={() => setChatMin(false)}>
+              <MessageSquareText size={19} />
+              <span>对话</span>
+              {thinking && <span className="activity-dot" />}
+            </button>
+          )}
+          <div className="float-bar"><div className="float-drag" onPointerDown={dragFloat("move")}><MessageSquareText size={16}/> AI 对话小窗（拖动移动）</div><button type="button" aria-label={floatFull ? "还原小窗大小" : "展开小窗接近全屏"} title={floatFull ? "还原小窗" : "展开接近全屏"} className="ui-icon" onClick={toggleFloatFull}><Maximize size={16}/></button><button type="button" aria-label="最小化小窗" className="ui-icon" onClick={()=>setFloatMin(true)}><Minimize size={17}/></button><div className="float-resize" aria-label="拖动缩放小窗" onPointerDown={dragFloat("resize")}>↘</div></div>
+          <div className="chat-grip" role="button" aria-label="拖动调整对话高度，拖满接近全屏，拖到最下收起不挡白板，双击切换大小" title="拖动调整高度，拖满接近全屏，拖到最下收起；双击切换大小" onPointerDown={(e)=>{e.preventDefault();const y0=e.clientY,r0=chatRatio;let moved=false;setGripDragging(true);const mv=(ev:PointerEvent)=>{if(Math.abs(ev.clientY-y0)>3)moved=true;setChatRatio(Math.min(.97,Math.max(0,r0+(y0-ev.clientY)/window.innerHeight)));};const up=()=>{window.removeEventListener("pointermove",mv);window.removeEventListener("pointerup",up);window.removeEventListener("pointercancel",up);setGripDragging(false);if(!moved){const now=Date.now();if(now-gripTapRef.current<400){gripTapRef.current=0;setChatRatio((r)=>r<=0.02?0.42:r<0.53?0.65:r<0.9?0.97:0.42);}else{gripTapRef.current=now;if(r0<=0.02)setChatRatio(0.42);}}else if(moved)setChatRatio((r)=>{if(r<0.14)return 0;if(r>=0.9)return 0.97;const stop=[0.28,0.42,0.65].find((x)=>Math.abs(x-r)<0.035);return stop??r;});};window.addEventListener("pointermove",mv);window.addEventListener("pointerup",up);window.addEventListener("pointercancel",up);}}><span className="chat-grip-label">对话已收起 · 点一下展开</span></div>
           <div className="chat-header">
             <button type="button" aria-label="历史会话" title="历史会话"
               className="ui-icon"

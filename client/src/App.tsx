@@ -7,7 +7,7 @@ import {
   Pencil, Play, Plus, Send, Settings, Sparkles, Square, Trash2, Type, Upload,
   Volume2, VolumeX, X, ZoomIn, ZoomOut, Minimize, LayoutGrid, MessageSquareText, Smartphone, ChevronRight, ChevronUp, MousePointerClick, MoreHorizontal, Scan,
 } from "lucide-react";
-import { api } from "./api";
+import { api, HAS_BUILTIN_MODEL } from "./api";
 import { actionFields } from "@hatch/space-sdk/fields" with { type: "macro" };
 import type { Actions } from "../../server/src/actions";
 
@@ -25,6 +25,7 @@ interface ChatMsg { id: string; role: "user" | "assistant"; content: string; ima
 interface Settings {
   mode: "builtin" | "custom"; baseUrl: string; apiKey: string; model: string;
   temperature: number; autoSpeak: boolean; voiceRate: number;
+  theme: "system" | "light" | "dark";
 }
 type Attachment =
   | { kind: "image"; name: string; dataBase64: string; mimeType: string; previewUrl: string; blobKey?: string }
@@ -47,14 +48,14 @@ const PRESETS = [
 ];
 const COLORS = [RED, INK, "#2e7d32", "#7b1fa2", "#e65100", "#37474f"];
 const DEFAULT_SETTINGS: Settings = {
-  mode: "builtin", baseUrl: "", apiKey: "", model: "", temperature: 0.7,
-  autoSpeak: false, voiceRate: 1,
+  mode: HAS_BUILTIN_MODEL ? "builtin" : "custom", baseUrl: "", apiKey: "", model: "", temperature: 0.7,
+  autoSpeak: false, voiceRate: 1, theme: "system",
 };
 
 function loadSettings(): Settings {
   try {
     const raw = localStorage.getItem("aizhu-settings");
-    if (raw) { const p=JSON.parse(raw) as Partial<Settings>; delete p.apiKey; return { ...DEFAULT_SETTINGS, ...p }; }
+    if (raw) { const p=JSON.parse(raw) as Partial<Settings>; delete p.apiKey; const merged = { ...DEFAULT_SETTINGS, ...p }; if (!HAS_BUILTIN_MODEL) merged.mode = "custom"; return merged; }
   } catch { /* ignore */ }
   return DEFAULT_SETTINGS;
 }
@@ -149,8 +150,21 @@ async function copyText(text: string): Promise<boolean> {
 export function App() {
   const queryClient = useQueryClient();
   const [settings, setSettings] = useState<Settings>(loadSettings);
+  // 外观：跟随系统/浅色/暗夜。data-theme 写解析后的实际值，
+  // 手动档时 CSS 变量由 [data-theme] 决定，不被系统深色覆盖。
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const apply = () => {
+      const resolved = settings.theme === "system" ? (mq.matches ? "dark" : "light") : settings.theme;
+      document.documentElement.dataset.theme = resolved;
+      document.documentElement.dataset.themePref = settings.theme;
+    };
+    apply();
+    mq.addEventListener?.("change", apply);
+    return () => mq.removeEventListener?.("change", apply);
+  }, [settings.theme]);
   const [tab, setTab] = useState<"board" | "chat">("board");
-  const [portraitLayout, setPortraitLayout] = useState<PortraitLayout>(()=>{try{const v=localStorage.getItem("aizhu-layout");return LAYOUTS.some(l=>l[0]===v)?(v as PortraitLayout):(window.innerWidth>=1100?"columns":"drawer");}catch{return "drawer";}});
+  const [portraitLayout, setPortraitLayout] = useState<PortraitLayout>(()=>{try{const v=localStorage.getItem("aizhu-layout");return LAYOUTS.some(l=>l[0]===v)?(v as PortraitLayout):(window.innerWidth>=1100||(window.innerWidth>=700&&window.innerWidth>window.innerHeight)?"columns":"drawer");}catch{return "drawer";}});
   const [chatRatio, setChatRatio] = useState(()=>{try{return Number(localStorage.getItem("aizhu-chat-ratio"))||0.42;}catch{return 0.42;}});
   const [chatOpen, setChatOpen] = useState(true);
   const [gripDragging, setGripDragging] = useState(false);
@@ -819,7 +833,7 @@ const message = text.trim();
 const atts = opts?.extraAttachments?? attachments;
 if ((!message &&!atts.length) || thinking ||!activeSessionId ||!board) return;
 if (settings.mode === "custom" && (!settings.baseUrl.trim() ||!settings.model.trim())) {
-showNotice("自定义 API 还没填全，先去设置里填 Base URL 和模型");
+showNotice("还没填 API，先去设置里填 Base URL、Key 和模型");
 setPanel("settings");
 return;
 }
@@ -1749,9 +1763,9 @@ showNotice("截图失败");
   );
 
   const examples: [string, string, string][] = [
-    ["正弦函数互动演示", "拖滑杆改 A 和 ω，看图像怎么变", "讲正弦函数 y=A·sin(ωx)：做个能拖滑杆改 A 和 ω 的互动演示"],
-    ["导数与切线斜率", "拖动切点，看 f′(x₀) 正负", "导数的几何意义：做个能拖动切点的互动图，看切线斜率怎么变"],
-    ["平抛运动模拟", "调初速度和高度，发射看轨迹", "平抛运动：做个能调初速度和高度、点发射看轨迹的模拟"],
+    ["正弦函数互动演示", "拖滑杆改 A、ω 看图像", "讲正弦函数 y=A·sin(ωx)：做个能拖滑杆改 A 和 ω 的互动演示"],
+    ["导数与切线斜率", "拖切点看 f′(x₀) 正负", "导数的几何意义：做个能拖动切点的互动图，看切线斜率怎么变"],
+    ["平抛运动模拟", "调初速、高度看轨迹", "平抛运动：做个能调初速度和高度、点发射看轨迹的模拟"],
     ["板书讲一道题", "f(x)=x³-3x 求单调区间", "这道题：已知 f(x)=x³-3x，求单调区间，板书步骤"],
   ];
 
@@ -2059,7 +2073,7 @@ aria-pressed={layer === v}
                 <GraduationCap size={38} strokeWidth={1.6} />
                 <p className="empty-title">从这里开始学习</p>
                 <p className="empty-description">
-                  问一道题或拍张错题发过去，AI 会在白板上板书、批注，还能做可拖滑杆的互动演示。你也可以圈住没看懂的地方问它。
+                  拍题发过去，AI 在白板上板书、批注，还能做互动演示；圈住没懂处也能问。
                 </p>
                 <div className="empty-suggestions">
                   {examples.map(([label, desc, prompt]) => (
@@ -2226,7 +2240,7 @@ aria-pressed={settings.autoSpeak}
               <div className="chat-empty">
                 <p className="chat-empty-title">今天想学什么？</p>
                 <p className="mx-auto max-w-[280px] text-sm leading-6">
-                  打字、语音、拍错题图片都行。讲解会写到左边白板上，适合的知识点会做成互动演示，你拖一拖、点一点就能看懂；你圈哪我讲哪。
+                  打字、语音、拍错题都行，讲解写到白板上，还能做互动演示；你圈哪我讲哪。
                 </p>
               </div>
             )}
@@ -2550,6 +2564,19 @@ className={`message-bubble ${
             {panel === "settings" && (
               <div className="space-y-5 text-sm leading-6">
                 <div>
+                  <div className="mb-2 font-semibold">外观</div>
+                  <div className="flex overflow-hidden rounded-xl border border-[var(--border)]" role="group" aria-label="外观">
+                    {([["system", "跟随系统"], ["light", "浅色"], ["dark", "暗夜"]] as const).map(([v, label]) => (
+                      <button key={v} type="button" aria-label={`外观 ${label}`} aria-pressed={settings.theme === v}
+                        onClick={() => setSettings((s) => ({ ...s, theme: v }))}
+                        className={`flex-1 py-2.5 ${settings.theme === v ? "bg-[var(--accent)] font-semibold text-[var(--on-accent)]" : "text-[var(--dim)]"}`}>
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+                {HAS_BUILTIN_MODEL ? (
+                <div>
                   <div className="mb-2 font-semibold">AI 来源</div>
                   <div className="flex overflow-hidden rounded-xl border border-[var(--border)]">
                     {([["builtin", "内置模型（免填）"], ["custom", "自定义 API"]] as const).map(([v, label]) => (
@@ -2561,6 +2588,12 @@ className={`message-bubble ${
                     ))}
                   </div>
                 </div>
+                ) : (
+                <div>
+                  <div className="mb-2 font-semibold">AI 来源 · 自定义 API</div>
+                  <p className="rounded-xl bg-[var(--accent-soft)] px-3 py-2.5 text-[var(--dim)]">网页版和 App 没有内置模型，填你自己的 API 就能用：选个预设或填 Base URL，再填 Key 和模型名。白板数据存在这台设备里。</p>
+                </div>
+                )}
                 {settings.mode === "custom" && (
                   <>
                     <div className="flex flex-wrap gap-1.5">

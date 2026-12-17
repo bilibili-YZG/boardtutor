@@ -41,6 +41,8 @@ function parseBoardFence(text:string){ const ops:BoardOp[]=[];
   const reply=text.replace(/```board\s*([\s\S]*?)```/g,(_m,body)=>{ try{const p=JSON.parse(body); if(Array.isArray(p)) for(const i of p){const c=clampOp(i); if(c) ops.push(c);}}catch{} return ""; }).trim();
   return { reply: reply||"（已更新白板）", ops: ops.slice(0,40) };
 }
+// 静态版（网页版/APK）没有内置模型，UI 据此隐藏内置选项、默认自定义 API。
+export const HAS_BUILTIN_MODEL = false;
 export const api = {
   async listSessions(_a:Record<string,never>){ const db=load(); return { sessions:[...db.sessions].sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt)).slice(0,50) }; },
   async createSession(a:{title?:string}){ const db=load(); const s={id:db.nextId++,title:a.title||"新的学习会话",updatedAt:new Date().toISOString()}; db.sessions.push(s); db.boards.push({id:db.nextId++,sessionId:s.id,name:"白板 1",boardJson:""}); save(db); return {id:s.id,title:s.title}; },
@@ -61,7 +63,7 @@ export const api = {
       const reply=data?.choices?.[0]?.message?.content??""; return {ok:true,message:`连通成功，模型回复：${String(reply).slice(0,60)||"（空）"}`}; }
     catch(e){ return {ok:false,message:e instanceof Error?e.message:String(e)}; } },
   async chat(a:{sessionId:number;message:string;images?:{dataBase64:string;mimeType:string;blobKey?:string}[];boardSummary?:string;focusContext?:string;config:Cfg|null;persistUser?:boolean}){
-    if(!a.config) throw new Error("静态版没有内置模型和云存档：去设置里切到「自定义 API」，填 Base URL、Key 和模型就能用，白板数据存在这台设备的浏览器里。");
+    if(!a.config) throw new Error("还没填 API：去设置里填 Base URL、Key 和模型就能用，白板数据存在这台设备里。");
     const db=load(); const history=db.messages.filter(m=>m.sessionId===a.sessionId).slice(-16);
     const userTurn=[a.boardSummary?`\n${a.boardSummary}`:"",a.focusContext?`\n${a.focusContext}`:"",`\n${a.message}`].filter(Boolean).join("\n\n");
     const msgs:unknown[]=[{role:"system",content:TEACHING_STYLE+CUSTOM_PROTOCOL},...history.map(h=>({role:h.role,content:h.content}))];

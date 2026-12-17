@@ -1,4 +1,5 @@
 @import "tailwindcss";
+@custom-variant dark (&:where([data-theme="dark"], [data-theme="dark"] *));
 @import "tailwindcss-safe-area";
 
 @theme {
@@ -4016,4 +4017,223 @@
 [data-layout="floating"] .chat-pane {
   max-width: calc(100% - var(--float-x) - 8px);
   max-height: calc(100% - var(--float-y) - 8px);
+}
+
+/* 空状态防截断（2026-12-17 用户指截图）：内容必须装进抽屉上方
+   可见区，居中溢出会把图标顶进工具栏、卡片压到缩放浮条上。
+   竖屏紧凑排布 + 底部预留缩放条高度；横屏四卡一排。 */
+@media (max-width: 700px) {
+  .board-empty {
+    gap: 6px;
+    padding: 12px 16px 64px;
+  }
+  [data-layout="drawer"] .board-empty,
+  [data-layout="focus"] .board-empty {
+    padding-bottom: calc(var(--chat-occlusion, 0px) + 58px);
+  }
+  .board-empty > svg {
+    width: 28px;
+    height: 28px;
+    margin-bottom: 0;
+    flex: none;
+  }
+  .empty-title {
+    font-size: 18px;
+    line-height: 24px;
+  }
+  .empty-description {
+    max-width: 340px;
+    font-size: 13px;
+    line-height: 19px;
+  }
+  .empty-suggestions {
+    width: 100%;
+    max-width: 520px;
+    gap: 8px;
+    margin-top: 4px;
+  }
+  .empty-suggestion {
+    min-width: 0;
+    min-height: 56px;
+    padding: 9px 12px;
+  }
+  .empty-suggestion-label {
+    font-size: 14px;
+    line-height: 18px;
+    overflow-wrap: anywhere;
+  }
+  .empty-suggestion-desc {
+    font-size: 12px;
+    line-height: 16px;
+    overflow-wrap: anywhere;
+  }
+  .chat-empty {
+    gap: 6px;
+    padding: 10px 12px 6px;
+  }
+  .chat-empty-title {
+    font-size: 17px;
+    line-height: 23px;
+  }
+  .chat-empty p {
+    max-width: 330px;
+    font-size: 13px;
+    line-height: 20px;
+  }
+}
+@media (orientation: landscape) and (max-height: 520px) {
+  .board-empty {
+    gap: 5px;
+    padding: 8px 16px 10px;
+    justify-content: flex-start;
+  }
+  [data-layout="drawer"] .board-empty,
+  [data-layout="focus"] .board-empty {
+    padding-bottom: calc(var(--chat-occlusion, 0px) + 8px);
+  }
+  .empty-title {
+    font-size: 16px;
+    line-height: 21px;
+  }
+  .empty-description {
+    display: none;
+  }
+  .empty-suggestions {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    width: min(780px, 100%);
+    gap: 8px;
+    margin-top: 2px;
+  }
+  .empty-suggestion {
+    min-width: 0;
+    min-height: 50px;
+    padding: 8px 11px;
+  }
+  .empty-suggestion-label {
+    font-size: 13px;
+    line-height: 17px;
+    overflow-wrap: anywhere;
+  }
+  .empty-suggestion-desc {
+    font-size: 11.5px;
+    line-height: 15px;
+    overflow-wrap: anywhere;
+  }
+  /* 横屏矮屏空板时缩放条只会压卡片，空状态先藏起来 */
+  .board-viewport:has(.board-empty) .zoom-dock {
+    display: none;
+  }
+  .chat-empty {
+    gap: 3px;
+    padding: 6px 10px 2px;
+  }
+  .chat-empty p {
+    font-size: 12.5px;
+    line-height: 18px;
+  }
+}
+
+/* 深色模式修复（2026-12-17 用户真机截图：按钮黑底黑字）：
+   GPT 覆盖层在文件后段用浅色值重定义了 --surface/--text 等变量，
+   盖掉文件前段的深色定义，但 --surface-alt 等没重定义的仍是深色值，
+   于是深色底配深色字。这里在最后把整套深色变量恢复一遍。 */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #101216;
+    --surface: #191c22;
+    --surface-alt: #20242c;
+    --surface-hover: #272c36;
+    --surface-active: #303644;
+    --surface-raised: #21252e;
+    --text: #edf0f6;
+    --dim: #a3adbf;
+    --muted: #8995aa;
+    --border: #2e3440;
+    --border-strong: #414a5b;
+    --accent: #a3b0ff;
+    --accent-hover: #b6c0ff;
+    --accent-soft: #2a3255;
+    --on-accent: #172044;
+    --board: #14171d;
+    --dot: #2c3442;
+    --ink: #c2d0fa;
+    --card: #1e222b;
+    --red: #ff8594;
+    --green: #59d6ad;
+    --wb-shadow-ink: 0 0 0;
+  }
+}
+
+/* chips/工具栏横滑不再加渐隐遮罩（真机上像一块光晕），
+   能滑靠露半个 chip 和工具栏的箭头提示就够了。 */
+.composer-actions,
+.chat-composer .composer-actions,
+.board-toolbar[data-fade-left],
+.board-toolbar[data-fade-right] {
+  mask-image: none;
+  -webkit-mask-image: none;
+}
+
+/* 横屏左右分栏时白板窄，建议卡两列两行，说明不用挤成三行 */
+@media (orientation: landscape) and (max-height: 520px) {
+  @container board (max-width: 620px) {
+    .empty-suggestions {
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      width: min(440px, 100%);
+    }
+  }
+}
+
+/* 外观手动档（设置里跟随系统/浅色/暗夜）：data-theme 是解析后的
+   实际值，特异性高于媒体查询的 :root，手动选浅色时系统深色
+   也盖不过来；跟随系统时由 JS 按系统值写 data-theme。 */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg: #f2f4f8;
+  --surface: #ffffff;
+  --surface-alt: #f6f7fa;
+  --surface-hover: #eef1f6;
+  --surface-active: #e7ebf2;
+  --surface-raised: #ffffff;
+  --text: #202635;
+  --dim: #687287;
+  --muted: #8590a3;
+  --border: #e2e6ef;
+  --border-strong: #cbd3df;
+  --accent: #485ed2;
+  --accent-hover: #374cc6;
+  --accent-soft: #eef1ff;
+  --on-accent: #ffffff;
+  --board: #f7f9fc;
+  --dot: #d5ddea;
+  --ink: #283656;
+  --card: #ffffff;
+  --red: #c84155;
+  --green: #138269;
+  --wb-shadow-ink: 25 39 72;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --bg: #101216;
+  --surface: #191c22;
+  --surface-alt: #20242c;
+  --surface-hover: #272c36;
+  --surface-active: #303644;
+  --surface-raised: #21252e;
+  --text: #edf0f6;
+  --dim: #a3adbf;
+  --muted: #8995aa;
+  --border: #2e3440;
+  --border-strong: #414a5b;
+  --accent: #a3b0ff;
+  --accent-hover: #b6c0ff;
+  --accent-soft: #2a3255;
+  --on-accent: #172044;
+  --board: #14171d;
+  --dot: #2c3442;
+  --ink: #c2d0fa;
+  --card: #1e222b;
+  --red: #ff8594;
+  --green: #59d6ad;
+  --wb-shadow-ink: 0 0 0;
 }

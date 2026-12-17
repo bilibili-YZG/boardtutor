@@ -11,6 +11,9 @@ import { createActionClient } from "@hatch/space-sdk/client";
 
 export const api = createActionClient<typeof Actions>();
 
+// 空间版有内置模型；静态构建（网页版/APK）换 static-src/api.ts，那边是 false。
+export const HAS_BUILTIN_MODEL = true;
+
 // Re-exported for convenience so client code can do
 //
 //     import { api, type ApiResponse } from "./api";

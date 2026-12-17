@@ -98,14 +98,12 @@ async function processImageFile(file: File): Promise<{ dataBase64: string; mimeT
 
 // AI-generated interactive HTML runs sandboxed with no network: CSP blocks
 // fetch/beacon/external images so a component can only compute locally.
-// The board never CSS-scales a card (that rasterizes the iframe/markdown as
-// a bitmap texture and text goes blurry at any zoom != 1, worst in Android
-// WebView). Cards are laid out at final screen pixels instead; the iframe
-// document itself carries `zoom` equal to the camera zoom, so its layout
-// width stays the designed board width while text is re-rasterized crisply
-// at the displayed size. Zoom changes arrive by postMessage (no reload, so
-// component state survives pinch/wheel zoom) and re-fire resize so canvas
-// components redraw at the new size.
+// Cards live in board coordinates and the whole board layer carries
+// translate(camera) scale(zoom), so card text and interactive content
+// grow/shrink exactly with the canvas (50% zoom = half-size text).
+// Chromium re-rasterizes DOM/iframe text at the settled scale, so it
+// stays sharp; layout never reflows, so cards never deform on zoom.
+// The iframe document itself is unzoomed (zoom:1) — the layer scales it.
 function wrapInteractiveHtml(content: string, zoom: number, savedState?: string): string {
   const z = Math.round(zoom * 100) / 100;
   // State sync: the component reports its latest user state (filled
@@ -370,22 +368,16 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
   }, [undoSnapshot]);
   const [htmlLockedId, setHtmlLockedId] = useState<string | null>(null); // HTML 组件默认可直接操作，锁定后才能拖动画布穿过它
   // srcDoc is cached per element so camera zoom never reloads a component;
-  // live zoom is pushed into the document by postMessage instead.
+  // the board layer transform scales the iframe with everything else.
   const htmlSrcRef = useRef(new Map<string, { content: string; src: string }>());
   const htmlFrameRefs = useRef(new Map<string, HTMLIFrameElement>());
   const stateAckRef = useRef(new Map<string, () => void>());
-  const postZoomToFrames = useCallback((zoom: number) => {
-    const z = Math.round(zoom * 100) / 100;
-    for (const frame of htmlFrameRefs.current.values()) {
-      frame.contentWindow?.postMessage({ type: "aizhu-zoom", zoom: z }, "*");
-    }
-  }, []);
   // Card height follows content, measured exactly: markdown/document
-  // card bodies are observed; their natural height (screen px, fonts
-  // scale with zoom) divided by zoom + header is the board-unit height
-  // the card should have. Cards the user resized by hand (autoH=false)
-  // are left alone. The estimate in board.ts covers the first paint.
-  const zoomRef = useRef(1.15);
+  // card bodies are observed in board units (offsetWidth/Height ignore
+  // the layer transform), so natural height + header is the board-unit
+  // height the card should have, independent of camera zoom. Cards the
+  // user resized by hand (autoH=false) are left alone. The estimate in
+  // board.ts covers the first paint.
   const cameraRef = useRef<Camera>({ ...DEFAULT_CAMERA });
   const measureObserverRef = useRef<ResizeObserver | null>(null);
   const measureCardBody = useCallback((node: HTMLDivElement | null) => {
@@ -396,15 +388,14 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
           const el = entry.target as HTMLElement;
           const id = el.dataset.measureId;
           if (!id || !el.isConnected || el.offsetHeight === 0) continue;
-          const z = Math.max(0.05, zoomRef.current);
           // Zoom alone must never change card height (no deformation/jump):
           // only refit when the board-unit width actually changed.
-          const bw = Math.round(el.offsetWidth / z);
+          const bw = Math.round(el.offsetWidth);
           const sig = bw + ":" + (el.dataset.measureLen ?? "");
           if (el.dataset.measureSig === sig && el.dataset.measuredOnce) continue;
           el.dataset.measureSig = sig;
           el.dataset.measuredOnce = "1";
-          const measured = Math.round(CARD_HEADER_H + el.offsetHeight / z);
+          const measured = Math.round(CARD_HEADER_H + el.offsetHeight);
           setBoards((prev) => {
             let changed = false;
             const next = prev.map((b) => {
@@ -482,13 +473,13 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
   const setCameraRef = useRef<(cam: Camera) => void>(() => undefined);
   // During pan/pinch/wheel, move the board layer with a compositor
   // transform only (no React re-render of cards/chat per move); commit
-  // the real camera once the gesture ends, then cards re-layout crisp.
+  // the real camera once the gesture ends. Cards are in board units,
+  // so translate+scale(zoom) is the whole camera — text scales with it.
   const applyTransientCam = useCallback((cam: Camera, base: Camera) => {
     transientCamRef.current = { cam, base };
     const layer = boardLayerRef.current;
     if (layer) {
-      const sc = cam.zoom / base.zoom;
-      layer.style.transform = `translate(${cam.x}px, ${cam.y}px) scale(${sc})`;
+      layer.style.transform = `translate(${cam.x}px, ${cam.y}px) scale(${cam.zoom})`;
     }
     const wrap = boardWrapRef.current;
     if (wrap) wrap.style.backgroundPosition = `${cam.x}px ${cam.y}px`;
@@ -499,12 +490,11 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
     if (wheelCommitRef.current) { window.clearTimeout(wheelCommitRef.current); wheelCommitRef.current = null; }
     if (t) setCameraRef.current(t.cam);
   }, []);
-  zoomRef.current = camera.zoom;
   cameraRef.current = camera;
-  // 手势提交后显式复原 layer transform，避免手写 scale 残留造成二次缩放
+  // 手势提交后显式复原 layer transform 到提交后的镜头，避免残留
   useEffect(() => {
     if (!transientCamRef.current && boardLayerRef.current) {
-      boardLayerRef.current.style.transform = `translate(${Math.round(camera.x)}px, ${Math.round(camera.y)}px)`;
+      boardLayerRef.current.style.transform = `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})`;
     }
   }, [camera.x, camera.y, camera.zoom]);
   const visibleElements = useMemo(
@@ -512,11 +502,6 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
     [elements, layer],
   );
   const selected = elements.find((e) => e.id === selectedId) ?? null;
-
-  useEffect(() => {
-    const raf = window.requestAnimationFrame(() => postZoomToFrames(camera.zoom));
-    return () => window.cancelAnimationFrame(raf);
-  }, [camera.zoom, postZoomToFrames]);
 
   // Interactive cards report their latest user state; persist it on the
   // element so refresh keeps it and the next AI turn can see it.
@@ -1826,7 +1811,7 @@ showNotice("截图失败");
   // ---- element rendering ----
   const badge = (el: BoardEl) => (
     <span
-      style={{ fontSize: 11 * camera.zoom }}
+      style={{ fontSize: 11 }}
       className={`inline-flex shrink-0 items-center rounded-md px-1.5 py-px font-semibold ${
         el.author === "user" ? "bg-red-100 text-[var(--red)] dark:bg-red-950" : "bg-[var(--accent-soft)] text-[var(--accent)]"
       }`}
@@ -1900,11 +1885,12 @@ showNotice("截图失败");
 
   const renderCard = (el: BoardEl) => {
     const isSelected = selectedId === el.id;
-    // Screen-pixel geometry (integer-rounded): text inside is laid out and
-    // rasterized at its final size, so it stays sharp at every zoom.
+    // Board-unit geometry: the layer transform scales everything, so
+    // text size is exactly proportional to camera zoom.
     const z = camera.zoom;
-    const sx = Math.round(el.x * z), sy = Math.round(el.y * z);
-    const sw = el.w * z, sh = el.h * z;
+    const sx = el.x, sy = el.y;
+    const sw = el.w, sh = el.h;
+    const screenW = el.w * z, screenH = el.h * z;
     if (el.type === "text") {
       return (
         <div
@@ -1931,7 +1917,7 @@ showNotice("截图失败");
               }}
               onPointerDown={(e) => e.stopPropagation()}
               className="font-hand w-full rounded-lg border-2 border-dashed border-[var(--red)] bg-[var(--card)] p-2 outline-none"
-              style={{ color: el.color ?? RED, fontSize: (el.fontSize ?? 20) * z }}
+              style={{ color: el.color ?? RED, fontSize: el.fontSize ?? 20 }}
               rows={2}
             />
           ) : (
@@ -1939,7 +1925,7 @@ showNotice("截图失败");
               className={`font-hand flex items-start gap-1.5 whitespace-pre-wrap ${
                 isSelected ? "rounded-lg outline-2 outline-dashed outline-[var(--red)]" : ""
               }`}
-              style={{ color: el.color ?? RED, fontSize: (el.fontSize ?? 20) * z, lineHeight: 1.35 }}
+              style={{ color: el.color ?? RED, fontSize: el.fontSize ?? 20, lineHeight: 1.35 }}
             >
               {el.author === "user" && badge(el)}
               <span>{el.content}</span>
@@ -1962,15 +1948,15 @@ showNotice("截图失败");
           title="拖动移动 · 双击编辑内容"
           onDoubleClick={() => openEditor(el)}
           className="flex shrink-0 cursor-move items-center gap-2 border-b border-[var(--border)] bg-black/[0.03] px-3 select-none dark:bg-white/[0.04]"
-          style={{ touchAction: "none", height: 38 * z }}
+          style={{ touchAction: "none", height: 38 }}
         >
           {badge(el)}
-          <span className="font-hand min-w-0 flex-1 truncate font-bold" style={{ fontSize: 15 * z }}>
+          <span className="font-hand min-w-0 flex-1 truncate font-bold" style={{ fontSize: 15 }}>
             {el.title ?? (el.type === "html" ? "交互演示" : el.type === "image" ? "图片" : el.type === "document" ? "文档" : "板书")}
           </span>
           {el.type === "html" && (
             <>
-              <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-100 px-1.5 py-px font-semibold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300" style={{ fontSize: 11 * z }}>
+              <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-100 px-1.5 py-px font-semibold text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300" style={{ fontSize: 11 }}>
                 <MousePointerClick size={12} /> 可互动
               </span>
               <button
@@ -1978,11 +1964,11 @@ showNotice("截图失败");
                 aria-label={htmlLockedId === el.id ? "解锁 HTML 组件，开始操作" : "锁定 HTML 组件，以便拖动画布"}
                 title={htmlLockedId === el.id ? "解锁后可拖滑杆/点选" : "锁定后手指/鼠标可穿过它拖动画布"}
                 className="rounded-md px-2 py-0.5 font-medium text-[var(--accent)] hover:bg-black/5"
-                style={{ fontSize: 12 * z, minHeight: 0, minWidth: 0 }}
+                style={{ fontSize: 12, minHeight: 0, minWidth: 0 }}
                 onPointerDown={(e) => e.stopPropagation()}
                 onClick={() => setHtmlLockedId(htmlLockedId === el.id || htmlLockedId === `open:${el.id}` ? (htmlLockedId === `open:${el.id}` ? el.id : `open:${el.id}`) : el.id)}
               >
-                {htmlLockedId === el.id || (sw > window.innerWidth * 0.92 && sh > window.innerHeight * 0.8 && htmlLockedId !== `open:${el.id}`) ? "点我操作" : "锁定"}
+                {htmlLockedId === el.id || (screenW > window.innerWidth * 0.92 && screenH > window.innerHeight * 0.8 && htmlLockedId !== `open:${el.id}`) ? "点我操作" : "锁定"}
               </button>
             </>
           )}
@@ -2007,19 +1993,18 @@ showNotice("截图失败");
                 const key = `${board?.id ?? 0}:${el.id}`;
                 const cached = htmlSrcRef.current.get(key);
                 if (cached && cached.content === content) return cached.src;
-                const src = wrapInteractiveHtml(content, z, el.state);
+                const src = wrapInteractiveHtml(content, 1, el.state);
                 htmlSrcRef.current.set(key, { content, src });
                 return src;
               })()}
-              onLoad={() => postZoomToFrames(camera.zoom)}
               className="block h-full w-full border-0 bg-white"
-              style={{ pointerEvents: htmlLockedId === el.id || (sw > window.innerWidth * 0.92 && sh > window.innerHeight * 0.8 && htmlLockedId !== `open:${el.id}`) ? "none" : "auto" }}
+              style={{ pointerEvents: htmlLockedId === el.id || (screenW > window.innerWidth * 0.92 && screenH > window.innerHeight * 0.8 && htmlLockedId !== `open:${el.id}`) ? "none" : "auto" }}
             />
           ) : (
             <div
               ref={measureCardBody}
               data-measure-id={el.id} data-measure-len={(el.content ?? "").length}
-              style={{ fontSize: 15 * z, padding: `${12 * z}px ${16 * z}px` }}
+              style={{ fontSize: 15, padding: "12px 16px" }}
             >
               <Markdown text={el.content ?? ""} className="text-[var(--text)]" />
             </div>
@@ -2029,8 +2014,8 @@ showNotice("截图失败");
           <div
             data-resize-id={el.id}
             aria-label="拖动改大小"
-            className="absolute right-0 bottom-0 h-6 w-6 cursor-nwse-resize"
-            style={{ touchAction: "none" }}
+            className="absolute right-0 bottom-0 cursor-nwse-resize"
+            style={{ touchAction: "none", width: 24 / Math.max(z, 0.5), height: 24 / Math.max(z, 0.5) }}
           >
             <div className="absolute right-1 bottom-1 h-3.5 w-3.5 rounded-sm border-2 border-[var(--red)] bg-[var(--card)]" />
           </div>
@@ -2344,13 +2329,12 @@ aria-pressed={layer === v}
             <div
               ref={boardLayerRef}
               className="absolute top-0 left-0 h-0 w-0"
-              style={{ transform: `translate(${Math.round(camera.x)}px, ${Math.round(camera.y)}px)`, transformOrigin: "0 0", willChange: "transform" }}
+              style={{ transform: `translate(${camera.x}px, ${camera.y}px) scale(${camera.zoom})`, transformOrigin: "0 0", willChange: "transform" }}
             >
               {visibleElements.filter((e) => e.type !== "shape" && e.type !== "path").map(renderCard)}
               <svg
                 className="pointer-events-none absolute top-0 left-0 z-[2] overflow-visible"
                 width={1} height={1} aria-hidden
-                style={{ transform: `scale(${camera.zoom})`, transformOrigin: "0 0" }}
               >
                 {visibleElements.filter((e) => e.type === "shape" || e.type === "path").map(renderShape)}
                 {draft && renderShape(draft)}
@@ -2359,8 +2343,8 @@ aria-pressed={layer === v}
                 <div
                   className="pointer-events-none absolute rounded border-2 border-dashed border-[var(--red)] bg-[var(--red)]/10"
                   style={{
-                    left: Math.round(cropRect.x * camera.zoom), top: Math.round(cropRect.y * camera.zoom),
-                    width: Math.round(cropRect.w * camera.zoom), height: Math.round(cropRect.h * camera.zoom),
+                    left: cropRect.x, top: cropRect.y,
+                    width: cropRect.w, height: cropRect.h,
                   }}
                 />
               )}

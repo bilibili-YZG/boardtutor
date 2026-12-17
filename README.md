@@ -1,4 +1,4 @@
-# AI 助学白板
+# 墨知
 
 左边无限白板、右边 AI 对话的助学应用（Muse Web Artifact，TypeScript + React）。
 

@@ -4279,3 +4279,340 @@
   .chat-composer{padding:4px 8px 6px}
   .composer-actions{margin-bottom:5px}
 }
+
+
+/* ============================================================
+   手机整合层 v3（2026-12-18）
+   目标：竖屏把 6 层 chrome 压到最少，把高度还给白板和对话；
+   统一阴影/圆角/动效曲线；底栏、抽屉、菜单按手机原生习惯重做。
+   放在文件最后，仅作用于 ≤700px 与手机横屏，桌面样式不受影响。
+   ============================================================ */
+
+:root {
+  --m-spring: cubic-bezier(.32, .72, 0, 1);   /* iOS 抽屉曲线：快起慢收 */
+  --m-out: cubic-bezier(.22, 1, .36, 1);
+}
+
+@media (max-width: 700px) {
+  :root { --dock-h: 54px; }
+
+  .app-root { background: var(--surface); }
+
+  /* ---------- 顶部：标签行 + 工具行，合计约 86px ---------- */
+  .app-root.app-root .board-header {
+    gap: 0;
+    padding: 0;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    box-shadow: none;
+  }
+  .app-root.app-root .board-header .board-sheets {
+    min-height: 40px;
+    padding: 4px 10px 0;
+    gap: 2px;
+    mask-image: linear-gradient(to right, transparent 0, #000 10px, #000 calc(100% - 18px), transparent);
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 10px, #000 calc(100% - 18px), transparent);
+  }
+  .app-root.app-root .sheet-tab {
+    height: 34px;
+    padding-inline: 11px;
+    border-radius: 10px;
+    font-size: 13px;
+    transition: background-color .2s, color .2s, box-shadow .2s;
+  }
+  .app-root.app-root .sheet-name { min-height: 34px; max-width: 132px; }
+  .app-root.app-root .sheet-tab .ui-icon {
+    width: 30px; height: 30px; min-width: 30px; min-height: 30px;
+  }
+  .app-root.app-root .sheet-add { height: 34px; padding-inline: 10px; border-radius: 10px; }
+  .app-root.app-root .board-header .board-toolbar {
+    min-height: 46px;
+    padding: 3px 8px 5px;
+    gap: 2px;
+    border-top: 0;
+  }
+  .app-root.app-root .board-toolbar .ui-tool,
+  .app-root.app-root .board-toolbar .ui-icon {
+    width: 40px; min-width: 40px; height: 38px; min-height: 38px;
+    border-radius: 12px;
+  }
+  .app-root.app-root .board-toolbar .ui-tool svg,
+  .app-root.app-root .board-toolbar .ui-icon svg { width: 19px; height: 19px; }
+  .app-root.app-root .board-toolbar .ui-tool[aria-pressed="true"] {
+    color: var(--accent);
+    background: var(--accent-soft);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+  .app-root.app-root .toolbar-more-btn { margin-left: auto; }
+  /* 右侧「还有更多」提示：去掉方块按钮，改成渐隐 + 小箭头 */
+  .app-root.app-root .toolbar-more {
+    right: 0; top: 0; transform: none;
+    width: 40px; height: 100%; min-height: 0;
+    border: 0; border-radius: 0; box-shadow: none;
+    justify-content: end; padding-right: 8px;
+    background: linear-gradient(to right, transparent, var(--surface) 62%);
+  }
+
+  /* ---------- 底栏：贴底的扁平导航，不再悬浮成一个胶囊 ---------- */
+  .app-root.app-root .mobile-tabs {
+    padding: 0 0 env(safe-area-inset-bottom, 0px);
+    background: var(--surface);
+    border-top: 1px solid var(--border);
+  }
+  .app-root.app-root .dock-inner {
+    max-width: none;
+    padding: 5px 10px;
+    gap: 6px;
+    border: 0;
+    border-radius: 0;
+    background: transparent;
+    box-shadow: none;
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+  }
+  .app-root.app-root .dock-button {
+    min-height: 44px;
+    border-radius: 14px;
+    font-size: 14px;
+    transition: background-color .22s, color .22s, scale .16s var(--m-out);
+  }
+  .app-root.app-root .dock-button:active { scale: .95; }
+  .app-root.app-root .dock-button[data-active="true"] {
+    background: var(--accent-soft);
+    box-shadow: none;
+  }
+  .app-root.app-root .dock-button.dock-layout {
+    flex: 0 0 auto;
+    min-height: 44px;
+    padding-inline: 12px;
+    border-radius: 14px;
+    background: transparent;
+    font-size: 13px;
+    color: var(--dim);
+  }
+  .app-root.app-root .dock-button.dock-layout[aria-expanded="true"] { background: var(--accent-soft); color: var(--accent); }
+  .app-root.app-root .dock-utility { flex: 0 0 44px; }
+  .app-root.app-root .dock-divider { height: 22px; opacity: .8; }
+
+  /* ---------- 抽屉：把手变薄，标题行变紧，输入区压缩 ---------- */
+  [data-layout="drawer"] .chat-pane,
+  [data-layout="split"] .chat-pane {
+    transition: max-height .42s var(--m-spring), height .42s var(--m-spring);
+  }
+  .app-shell[data-grip-dragging] .chat-pane { transition: none; }
+  [data-layout="drawer"] .chat-pane {
+    border: 0;
+    border-top: 1px solid var(--border);
+    border-radius: 22px 22px 0 0;
+    box-shadow: var(--wb-shadow-sheet);
+  }
+  .app-root.app-root .chat-grip {
+    height: 24px; min-height: 24px; margin: 0;
+  }
+  .app-root.app-root .chat-grip::before { width: 38px; height: 4px; background: var(--border-strong); opacity: .75; }
+  .app-root.app-root .chat-header {
+    min-height: 46px;
+    padding: 0 6px 4px 6px;
+    gap: 2px;
+    border-bottom: 0;
+  }
+  .app-root.app-root .chat-header .ui-icon { width: 40px; height: 40px; min-width: 40px; min-height: 40px; border-radius: 12px; }
+  .app-root.app-root .chat-header .ui-icon svg { width: 19px; height: 19px; }
+  .app-root.app-root .chat-title { font-size: 15px; line-height: 20px; }
+  .app-root.app-root .chat-subtitle { font-size: 11px; line-height: 14px; }
+
+  .app-root.app-root .chat-scroll {
+    padding: 6px 14px 14px;
+    border-top: 1px solid color-mix(in srgb, var(--border) 70%, transparent);
+    scroll-padding-block: 12px;
+  }
+  .app-root.app-root .chat-scroll > * + * { margin-top: 14px; }
+  .app-root.app-root .message-bubble { font-size: 15px; line-height: 1.68; }
+  .app-root.app-root .message-bubble[data-role="user"] {
+    max-width: 86%;
+    padding: 9px 14px;
+    border-radius: 18px 18px 6px 18px;
+    line-height: 1.55;
+  }
+  .app-root.app-root .message-bubble[data-role="assistant"] { padding: 2px 2px 0; }
+  .app-root.app-root .message-action {
+    min-height: 30px; padding: 3px 9px; font-size: 12px; border-radius: 9px;
+    color: var(--muted);
+  }
+  .app-root.app-root .message-actions { margin-top: 0; opacity: .9; }
+  .app-root.app-root .message-bubble[data-role="user"] .message-action {
+    color: color-mix(in srgb, var(--on-accent) 82%, transparent);
+  }
+
+  .app-root.app-root .chat-composer {
+    max-height: 56%;
+    padding: 8px 10px calc(8px + env(safe-area-inset-bottom, 0px) * 0);
+    border-top: 1px solid var(--border);
+    background: var(--surface);
+  }
+  .app-root.app-root .chat-composer > .composer-actions {
+    gap: 6px;
+    margin: 0 -10px 8px;
+    padding: 0 10px;
+    mask-image: linear-gradient(to right, transparent 0, #000 10px, #000 calc(100% - 24px), transparent);
+    -webkit-mask-image: linear-gradient(to right, transparent 0, #000 10px, #000 calc(100% - 24px), transparent);
+  }
+  .app-root.app-root .composer-chip {
+    min-height: 34px;
+    padding: 0 13px;
+    border-radius: 999px;
+    font-size: 13px;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+  }
+  .app-root.app-root .composer-chip.chip-primary {
+    color: var(--accent);
+    background: var(--accent-soft);
+    border-color: color-mix(in srgb, var(--accent) 24%, transparent);
+    font-weight: 600;
+  }
+  .app-root.app-root .composer-chip:active:not(:disabled) { scale: .96; }
+  .app-root.app-root .composer-box {
+    min-height: 48px;
+    border-width: 0;
+    padding: 4px;
+    gap: 2px;
+    border-radius: 24px;
+    background: var(--surface-alt);
+    border-color: transparent;
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+  .app-root.app-root .composer-box:focus-within {
+    background: var(--surface);
+    box-shadow: inset 0 0 0 1.5px var(--accent), 0 0 0 4px var(--wb-ring);
+  }
+  .app-root.app-root .composer-box .ui-icon { width: 40px; height: 40px; min-width: 40px; min-height: 40px; border-radius: 50%; }
+  .app-root.app-root .composer-box .ui-icon svg { width: 20px; height: 20px; }
+  .app-root.app-root .composer-box textarea,
+  .app-root.app-root .composer-input {
+    min-height: 40px;
+    padding: 9px 4px;
+    font-size: 16px;
+    line-height: 22px;
+  }
+  .app-root.app-root .composer-input::placeholder { font-size: 15px; }
+  .app-root.app-root .composer-send {
+    width: 40px; height: 40px; min-width: 40px; min-height: 40px;
+    border-radius: 50%;
+    transition: background-color .2s, color .2s, scale .16s var(--m-out);
+  }
+  .app-root.app-root .composer-send:active:not(:disabled) { scale: .9; }
+
+  /* ---------- 画布上的浮层 ---------- */
+  .app-root.app-root .zoom-dock {
+    padding: 3px;
+    border-radius: 14px;
+    box-shadow: var(--wb-shadow-md);
+    background: var(--wb-glass);
+  }
+  .app-root.app-root .zoom-dock-btn { width: 36px; height: 36px; min-width: 36px; min-height: 36px; }
+  .app-root.app-root .selection-bar {
+    gap: 4px;
+    padding: 5px;
+    border-radius: 18px;
+    box-shadow: var(--wb-shadow-lg);
+    animation: wb-pop-in .22s var(--m-out) backwards;
+  }
+  .app-root.app-root .selection-primary,
+  .app-root.app-root .selection-action { min-height: 40px; border-radius: 13px; }
+
+  /* ---------- 菜单：手机上做成底部弹层 ---------- */
+  .app-root.app-root .menu-backdrop {
+    background: rgb(12 18 34 / 28%);
+    animation: wb-fade-in .2s ease-out backwards;
+    z-index: 70;
+  }
+  .app-root.app-root .layout-popover {
+    position: fixed;
+    left: 10px; right: 10px;
+    width: auto;
+    bottom: calc(var(--dock-h) + env(safe-area-inset-bottom, 0px) + 8px);
+    max-height: min(72dvh, 560px);
+    border-radius: 22px;
+    box-shadow: var(--wb-shadow-lg);
+    transform-origin: bottom center;
+    animation: wb-rise-in .32s var(--m-out) backwards;
+    z-index: 80;
+  }
+  .app-root.app-root .tool-menu {
+    position: fixed;
+    left: 10px; right: 10px; top: auto;
+    width: auto;
+    bottom: calc(var(--dock-h) + env(safe-area-inset-bottom, 0px) + 8px);
+    max-height: min(72dvh, 560px);
+    border-radius: 22px;
+    box-shadow: var(--wb-shadow-lg);
+    transform-origin: bottom center;
+    animation: wb-rise-in .32s var(--m-out) backwards;
+    z-index: 80;
+  }
+  .app-root.app-root .tool-menu-item { min-height: 48px; border-radius: 14px; }
+
+  .app-root.app-root .dialog-backdrop {
+    align-items: flex-end;
+    padding: 0;
+  }
+  .app-root.app-root .settings-dialog {
+    width: 100%;
+    max-width: 100%;
+    max-height: min(92dvh, 100% - 8px);
+    padding: 18px 16px calc(18px + env(safe-area-inset-bottom, 0px));
+    border-radius: 24px 24px 0 0;
+    border-bottom: 0;
+    animation: wb-rise-in .38s var(--m-spring) backwards;
+  }
+  .app-root.app-root .undo-bar,
+  .app-root.app-root .app-notice { border-radius: 16px; }
+}
+
+/* 手机横屏：左右并排更合适，高度极其宝贵 */
+@media (orientation: landscape) and (max-height: 520px) {
+  :root { --dock-h: 44px; }
+  .app-root.app-root .board-header .board-sheets { min-height: 36px; padding-top: 2px; }
+  .app-root.app-root .sheet-tab, .app-root.app-root .sheet-add, .app-root.app-root .sheet-name { height: 32px; min-height: 32px; }
+  .app-root.app-root .board-header .board-toolbar { min-height: 42px; padding: 2px 8px 3px; }
+  .app-root.app-root .board-toolbar .ui-tool, .app-root.app-root .board-toolbar .ui-icon { height: 36px; min-height: 36px; }
+  .app-root.app-root .mobile-tabs { border-top: 1px solid var(--border); padding: 0 env(safe-area-inset-right, 0px) 0 env(safe-area-inset-left, 0px); background: var(--surface); }
+  .app-root.app-root .dock-inner { padding: 2px 10px; max-width: none; border: 0; border-radius: 0; background: transparent; box-shadow: none; backdrop-filter: none; }
+  .app-root.app-root .dock-button, .app-root.app-root .dock-button.dock-layout { min-height: 38px; border-radius: 12px; }
+  .app-root.app-root .chat-grip { height: 18px; min-height: 18px; margin: 0; }
+  .app-root.app-root .chat-header { min-height: 40px; }
+  .app-root.app-root .chat-header .ui-icon { width: 36px; height: 36px; min-width: 36px; min-height: 36px; }
+  .app-root.app-root .chat-composer { padding: 5px 10px 6px; }
+  .app-root.app-root .chat-composer > .composer-actions { margin-bottom: 5px; }
+  .app-root.app-root .composer-chip { min-height: 30px; }
+  .app-root.app-root .composer-box { min-height: 42px; }
+  .app-root.app-root .composer-box textarea, .app-root.app-root .composer-input { min-height: 34px; padding: 6px 4px; }
+  .app-root.app-root .composer-box .ui-icon, .app-root.app-root .composer-send { width: 34px; height: 34px; min-width: 34px; min-height: 34px; }
+  .app-root.app-root .layout-popover, .app-root.app-root .tool-menu { max-height: calc(100dvh - 60px); left: auto; right: 10px; width: min(380px, calc(100vw - 20px)); }
+  .app-root.app-root .settings-dialog { max-width: 560px; border-radius: 22px; }
+  .app-root.app-root .dialog-backdrop { align-items: center; padding: 8px; }
+}
+
+/* 手机横屏沿用抽屉/分屏时，别让对话被压成一条缝 */
+@media (orientation: landscape) and (max-height: 520px) {
+  .app-shell:not([data-chat-collapsed])[data-layout="drawer"] .chat-pane,
+  .app-shell:not([data-chat-collapsed])[data-layout="split"] .chat-pane {
+    max-height: max(clamp(44px, var(--chat-size), 100%), 74%);
+  }
+}
+
+/* 小屏（≤360px，如 iPhone SE / 老安卓）再收一点 */
+@media (max-width: 360px) {
+  .app-root.app-root .dock-button { font-size: 13px; }
+  .app-root.app-root .dock-button.dock-layout { padding-inline: 9px; }
+  .app-root.app-root .chat-scroll { padding-inline: 11px; }
+  .app-root.app-root .composer-chip { padding-inline: 11px; }
+}
+
+/* 减弱动效偏好 */
+@media (prefers-reduced-motion: reduce) {
+  .app-root.app-root .chat-pane { transition: none !important; }
+  .app-root.app-root .dock-button:active, .app-root.app-root .composer-chip:active, .app-root.app-root .composer-send:active { scale: 1; }
+}

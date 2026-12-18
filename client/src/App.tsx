@@ -57,7 +57,7 @@ const DEFAULT_SETTINGS: Settings = {
 function loadSettings(): Settings {
   try {
     const raw = localStorage.getItem("aizhu-settings");
-    if (raw) { const p=JSON.parse(raw) as Partial<Settings>; delete p.apiKey; const merged = { ...DEFAULT_SETTINGS, ...p }; if (!HAS_BUILTIN_MODEL) merged.mode = "custom"; return merged; }
+    if (raw) { const p=JSON.parse(raw) as Partial<Settings>; const merged = { ...DEFAULT_SETTINGS, ...p }; if (!HAS_BUILTIN_MODEL) merged.mode = "custom"; return merged; }
   } catch { /* ignore */ }
   return DEFAULT_SETTINGS;
 }
@@ -211,7 +211,7 @@ export function App() {
   }, [settings.theme]);
   const [tab, setTab] = useState<"board" | "chat">("board");
   const [portraitLayout, setPortraitLayout] = useState<PortraitLayout>(()=>{try{const v=localStorage.getItem("aizhu-layout");return LAYOUTS.some(l=>l[0]===v)?(v as PortraitLayout):(window.innerWidth>=1100||(window.innerWidth>=700&&window.innerWidth>window.innerHeight)?"columns":"drawer");}catch{return "drawer";}});
-  const [chatRatio, setChatRatio] = useState(()=>{try{const v=localStorage.getItem("aizhu-chat-ratio");return v===null?0.42:Math.min(.97,Math.max(0,Number(v)||0));}catch{return 0.42;}});
+  const [chatRatio, setChatRatio] = useState(()=>{const d=window.innerWidth<=700?(window.innerHeight<700?0.56:0.48):0.42;try{const v=localStorage.getItem("aizhu-chat-ratio");return v===null?d:Math.min(.97,Math.max(0,Number(v)||0));}catch{return d;}});
   const [chatOpen, setChatOpen] = useState(true);
   const [gripDragging, setGripDragging] = useState(false);
   // 左右分栏时对话宽度可拖：null = 用 CSS 默认 clamp，拖过后记住像素宽
@@ -295,7 +295,7 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
     }catch{setImmersive(true);}
   },[immersive]);
   const chatCollapsed = chatRatio <= 0.02;
-  const openChat=useCallback(()=>{setChatOpen(true);setFloatMin(false);setChatMin(false);setTab("chat");setChatRatio((r)=>(r<0.2?0.42:r));},[]);
+  const openChat=useCallback(()=>{setChatOpen(true);setFloatMin(false);setChatMin(false);setTab("chat");setChatRatio((r)=>(r<0.2?(window.innerWidth<=700?(window.innerHeight<700?0.56:0.48):0.42):r));},[]);
   const effectiveLayout = portraitLayout;
   const visibleChat = chatOpen && !(portraitLayout==="floating" && floatMin);
   const dragFloat=(mode:"move"|"resize")=>(e:React.PointerEvent)=>{e.preventDefault();const x0=e.clientX,y0=e.clientY,r0={...floatRect};const mv=(ev:PointerEvent)=>{if(mode==="move")setFloatRect({x:Math.max(0,Math.min(innerWidth-80,r0.x+ev.clientX-x0)),y:Math.max(0,Math.min(innerHeight-80,r0.y+ev.clientY-y0)),w:r0.w,h:r0.h});else setFloatRect({x:r0.x,y:r0.y,w:Math.max(260,Math.min(innerWidth-r0.x,r0.w+ev.clientX-x0)),h:Math.max(300,Math.min(innerHeight-r0.y,r0.h+ev.clientY-y0))});};const up=()=>{removeEventListener("pointermove",mv);removeEventListener("pointerup",up);};addEventListener("pointermove",mv);addEventListener("pointerup",up);};
@@ -371,6 +371,12 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
   // the board layer transform scales the iframe with everything else.
   const htmlSrcRef = useRef(new Map<string, { content: string; src: string }>());
   const htmlFrameRefs = useRef(new Map<string, HTMLIFrameElement>());
+  // 卡片被删/换白板后再清 srcDoc 缓存，避免无限增长。
+  useEffect(() => {
+    const live = new Set<string>();
+    for (const b of boards) for (const e of b.elements) if (e.type === "html") live.add(`${b.id}:${e.id}`);
+    for (const k of [...htmlSrcRef.current.keys()]) if (!live.has(k)) htmlSrcRef.current.delete(k);
+  }, [boards]);
   const stateAckRef = useRef(new Map<string, () => void>());
   // Card height follows content, measured exactly: markdown/document
   // card bodies are observed in board units (offsetWidth/Height ignore
@@ -578,7 +584,7 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
   }, []);
 
   useEffect(() => {
-    const { apiKey: _omit, ...prefs } = settings; localStorage.setItem("aizhu-settings", JSON.stringify(prefs));
+    try { localStorage.setItem("aizhu-settings", JSON.stringify(settings)); } catch { /* 存储不可用时忽略 */ }
   }, [settings]);
 
   // ---- sessions / boards loading ----
@@ -797,9 +803,13 @@ const eraserPendingRef = useRef<Set<string>>(new Set());
         zoom = Math.min(1.4, Math.max(0.45, fit)); // fit-all 也不许缩到看不见字
         camY = visH / 2 - (rect.y + rect.h / 2) * zoom;
       }
+      // 内容比屏幕宽（缩放已到阅读下限）时左对齐，不要居中把左半边裁掉。
+      const camX = reading && rect.w * zoom > vw - 16
+        ? 8 - rect.x * zoom
+        : vw / 2 - (rect.x + rect.w / 2) * zoom;
       const cam: Camera = {
         zoom,
-        x: vw / 2 - (rect.x + rect.w / 2) * zoom,
+        x: camX,
         y: camY,
       };
       const targetId = boardId ?? board?.id;
@@ -1982,9 +1992,13 @@ showNotice("截图失败");
           ) : el.type === "html" ? (
             <iframe
               ref={(node) => {
+                // 注意：内联 ref 回调每次渲染都会被 React 先以 null 再以 node 调用一遍，
+                // 这里只能维护 frame 引用，绝不能清 srcDoc 缓存——否则学生每操作一次（状态回传 →
+                // el.state 变 → 重渲染），srcDoc 就用新状态重算、iframe 整页重载，组件里的 JS
+                // 状态全部「弹回」初始。缓存由下面的 effect 在卡片真正消失后清理。
                 const key = `${board?.id ?? 0}:${el.id}`;
                 if (node) htmlFrameRefs.current.set(key, node);
-                else { htmlFrameRefs.current.delete(key); htmlSrcRef.current.delete(key); }
+                else htmlFrameRefs.current.delete(key);
               }}
               title={el.title ?? "HTML 演示"}
               sandbox="allow-scripts"
@@ -2940,13 +2954,22 @@ className={`message-bubble ${
                         placeholder="https://…/v1"
                         className="w-full rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2.5 outline-none focus:border-[var(--accent)]" />
                     </label>
-                    <label className="block">
-                      <span className="mb-1 block text-[var(--dim)]">API Key（只存在内存里，不保存；刷新页面后要重新填）</span>
-                      <input {...FIELDS.testApi.config.apiKey} aria-label="API Key" type="password" value={settings.apiKey}
-                        onChange={(e) => setSettings((s) => ({ ...s, apiKey: e.target.value }))}
-                        placeholder="sk-…"
-                        className="w-full rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2.5 outline-none focus:border-[var(--accent)]" />
-                    </label>
+                    <div className="block">
+                      <span className="mb-1 block text-[var(--dim)]">API Key（保存在这台设备的浏览器/App 本地存储里，刷新和重开都在；只存在本机，不会进白板导出和会话数据）</span>
+                      <div className="flex gap-2">
+                        <input {...FIELDS.testApi.config.apiKey} aria-label="API Key" type="text" autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false} value={settings.apiKey}
+                          onChange={(e) => setSettings((s) => ({ ...s, apiKey: e.target.value }))}
+                          placeholder="sk-…（可直接粘贴）"
+                          className="min-w-0 flex-1 rounded-xl border border-[var(--border)] bg-[var(--card)] px-3 py-2.5 outline-none focus:border-[var(--accent)]" />
+                        {settings.apiKey && (
+                          <button type="button" aria-label="清除 API Key"
+                            onClick={() => { setSettings((s) => ({ ...s, apiKey: "" })); showNotice("API Key 已清除"); }}
+                            className="shrink-0 rounded-xl border border-[var(--border)] px-3 py-2.5 font-semibold">
+                            清除 Key
+                          </button>
+                        )}
+                      </div>
+                    </div>
                     <label className="block">
                       <span className="mb-1 block text-[var(--dim)]">模型名（要支持看图才能讲图片题）</span>
                       <input {...FIELDS.testApi.config.model} aria-label="模型名" value={settings.model}

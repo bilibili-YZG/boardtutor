@@ -37,3 +37,9 @@
 - `client/src/exportPng.ts` — 白板 PNG 导出 / 框选截图
 - `server/src/actions.ts` — 会话/白板/错题本/图片上传/AI 对话（含工具调用提示词与自定义 API 代理）
 - `server/src/schema.ts` + `drizzle/` — 数据库结构与迁移
+
+## 提示词与联网检索（2026-12 更新）
+
+- AI 老师的提示词在 `server/src/prompts.ts`，联网检索（维基百科查资料、Wikimedia Commons / Openverse 找图，免 key）在 `server/src/research.ts`。
+- 静态版（网页 / APK）用 `static-src/api.ts`，其中 `<<SYNC:BEGIN>>…<<SYNC:END>>` 之间是生成的；**改了上面两个文件后运行 `node static-src/sync.mjs`**，再构建静态版。
+- AI 要检索时：自定义 API 走 ` ```search ` 代码块，内置模型走 `searches` 字段；服务端/浏览器执行检索后再让模型正式回复，每轮最多一次、至多 3 条检索词。

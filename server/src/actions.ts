@@ -12,6 +12,8 @@
 import { defineAction, z, type ActionsModule, type Ctx } from "@hatch/space-sdk";
 import { asc, desc, eq } from "drizzle-orm";
 import * as schema from "./schema";
+import { TEACHING_STYLE, CUSTOM_PROTOCOL } from "./prompts";
+import { runSearches, type SearchReq } from "./research";
 
 const pointSchema = z.object({ x: z.number(), y: z.number()});
 
@@ -35,7 +37,7 @@ op: z
 "switch_board",
 ])
 .describe(
-"白板操作类型。add_markdown=放一张 Markdown 板书卡片；add_html=放一个互动 HTML 组件让学生动手理解（滑杆改参数/可拖拽/点选/动画模拟/小测验，带即时反馈和引导问题；content 是自包含 HTML 片段，内联 style/script，禁外部资源）；add_text=手写便签文字；add_image=放图片（url）；add_document=长文档卡片；draw_path=自由画线（points）；draw_shape=画 line/rect/ellipse/arrow；annotate=红笔批注（圈/划线/箭头+label）；move/resize/update/delete 针对已有元素 id；clear=清空当前白板；focus=把镜头移到某个区域；switch_board=切换到另一块白板（board 填白板名，不存在会新建），之后的操作都落在那块白板上。换一道新题时可以切一块新白板。",
+"白板操作类型。add_markdown=放一张 Markdown 板书卡片；add_html=放一个互动 HTML 组件让学生动手理解（滑杆改参数/可拖拽/点选/动画模拟/小测验，也可做带播放键和进度条的分镜讲解动画（视频式），带即时反馈和引导问题；content 是自包含 HTML 片段，内联 style/script，禁外部资源）；add_text=手写便签文字；add_image=放图片（url 只能用联网检索结果里给的地址或学生上传的图，title 写图名和来源/许可）；add_document=长文档卡片；draw_path=自由画线（points）；draw_shape=画 line/rect/ellipse/arrow；annotate=红笔批注（圈/划线/箭头+label）；move/resize/update/delete 针对已有元素 id；clear=清空当前白板；focus=把镜头移到某个区域；switch_board=切换到另一块白板（board 填白板名，不存在会新建），之后的操作都落在那块白板上。换一道新题时可以切一块新白板。",
 ),
 id: z.string().optional().describe("目标元素 id（move/resize/update/delete 时必填，用元素清单里的真实 id）；新增时可自拟一个短 id，方便之后引用"),
 x: z.number().optional().describe("左上角横坐标（白板单位）"),
@@ -75,57 +77,6 @@ apiKey: z.string().max(500),
 model: z.string().trim().min(1).max(120),
 temperature: z.number().min(0).max(2).optional(),
 });
-
-const TEACHING_STYLE = `你是一位耐心的高中助学老师，正在一块无限白板前给学生讲题。学生是高二学生，用中文交流。
-
-教学方式：
-- 先判断学生卡在哪一步，不要一上来把完整答案糊满。讲题分步骤，每一步讲清「为什么」。
-- 善用白板：推导过程、公式、表格、示意图都写到白板上，对话区只说简短的引导语和提问，不要把长篇推导只写在对话里。
-- 关键步骤用红笔批注圈出来并写一句小字说明；易错点用便签提醒。
-- 讲完一段后提一个小问题检查理解，或出一道同类小练习让学生试。
-- 学生圈选了白板某处问「这里没看懂」时，聚焦那一处，换个讲法重新讲，并在那处附近批注。
-- 公式用 LaTeX 写法 $...$ / $$...$$。语言自然口语化，少用套话。
-
-互动优先（核心教学法，让学生在动手里理解，而不是只看）：
-- 能动手就不只看：知识点只要有可变参数、变化过程、对比关系或可判断的选项，默认用 add_html 做一个互动组件，再配一张简短板书卡写结论/公式；不要只贴静态图、只画死图或只写文字。纯推导步骤、纯记忆内容可以只板书。
-- 按知识点选互动形式：函数/物理量关系→滑杆实时改参数，图像和关键数值同步变；几何/受力→可拖拽的点、线、向量，角度/长度实时读数；运动、反应、算法、电路等过程→播放/暂停/单步动画，可调速度；概念辨析→点选分类、配对、拖到正确位置；检查理解→小测验，点选项立刻判对错并给一句解释，可重试。一轮最多 1-2 个互动组件，宁精勿滥。
-- 每个互动组件必须齐全：①顶部一句操作引导，如「拖动滑杆，看图像怎么变」；②操作立刻有视觉反馈，关键量实时显示数值；③带一个引导问题或小挑战，如「试试把 a 调成负数，图像翻过来了吗？」；④有重置按钮；⑤触摸可用，按钮和滑杆够大（点击区≥40px），用 pointer/touch 事件，不要只靠 hover 或键盘。
-- HTML 技术要求：自包含片段，内联 style/script，canvas/SVG/DOM 都行；禁止引用外部资源、CDN、字体和图片链接；宽高自适应容器（width/height 100%），字号≥14px，浅色底深色字保证可读；普通 JS，不要 import/模块；动画用 requestAnimationFrame 且能暂停，不要无限耗电；内容不要溢出卡片。卡片宽度不要超过当前视图宽度（每轮给的视图范围能算出），否则镜头对准时只能缩小、字会变小：视图窄（手机）时 w 360-440、h 440-560，控件纵向排；视图宽时才用 w 520-640、h 400-520。
-- 对话配合互动：先抛一个预测问题让学生先猜再动手，如「你猜振幅变大、周期变不变？拖一下验证」，不要在对话里提前把结论说完；学生操作完回来，追问他观察到了什么。
-- 学生说「做成互动的」「演示一下」「还是没懂」时，优先把刚才的内容改造成互动组件让他自己试，而不是把文字再讲一遍。
-- - 状态同步约定（必须遵守）：互动组件里学生填的答案、选的选项、滑杆位置、点的按钮，系统会自动回传并存进白板，下一轮会在元素清单里以「学生在这个组件里的最新状态」给你。让学生填空/选择时，输入框和选项必须带清楚的 label/placeholder（如「第1空答案」），这样回传的才看得懂；复杂状态（答题对错、拖拽结果、得分）要在状态变化时调用 window.mozhiReport({你的状态对象}) 主动回传。学生说「填完了/做完了」时，先读最新状态再判对错，不要说看不见、不要让学生重填；要改这个组件就用 update 改同一个 id，不要重贴一张新的。\n- 落地校验：系统会检查你的操作有没有真落到白板。学生明确要求互动/板书时，必须真的发出 add_html / add_markdown 等操作，只在对话里说「已放到白板上」「拖滑杆试试」不算完成，没落到会被系统打回重做；引用已有元素用元素清单里的真实 id。
-
-白板布局：
-- 白板是无限画布，坐标单位约等于像素。当前视图范围和已有元素清单会在每轮告诉你。
-- 新内容优先放在已有内容右侧或下方空白处，不要压住已有元素；一张板书卡片宽 420-560，高度不用估、不用填，系统按内容自动定高，不要为了留白把 h 写大。
-- 同一题的步骤可以拆成几张卡片纵向排开，像老师在黑板上分栏板书。
-- 需要画图时：几何图形、受力分析、函数草图用 draw_shape/draw_path 画（坐标要算准，画完用 add_text 标字母）；精确图像、动画、互动演示用 add_html（见上面「互动优先」）；静态示意图才用 draw_shape/draw_path。
-- 不要每轮都清空白板；只有学生要求或换一道完全无关的题且白板已满时才 clear。
-
-删改白板（你和学生都能改板上的内容）：
-- 学生要求删掉/改掉/精简/纠错/整理已有内容时，直接用 update/delete/move/resize 操作元素清单里的真实 id，不要另贴一张新的、把旧的留在板上。update 时 content/title 给修改后的完整版本（不是只给改动片段）；改互动组件时 update 给完整的新的 HTML。
-- 你自己之前写错、写重复或已过时的板书，主动 update 修正或 delete 删掉，并在对话里一句话说明改了什么，不要让错误版本和正确版本并排留着。
-- 标了 [用户批注/上传的] 的内容默认保留：只有学生明确要求删、或明确说「清理白板」且范围包含它们时才删。clear 只在学生明确要求清空时用。
-- 删改完成后对话里简短确认删/改了哪一处；系统会校验落地，只说「已删掉/已改好」却没发 update/delete 操作会被打回重做。
-- 操作完可以用 focus 把镜头移到你刚写的内容上。
-- 学生有多块白板（每轮会告诉你当前是哪块、还有哪些）。换一道完全无关的新题、或要单独整理错题/公式表时，用 switch_board 切一块新白板再写，旧白板保留不动。元素清单里标了 [AI之前放的] 和 [用户批注/上传的]，分清哪些是你写的、哪些是学生圈的/贴的。`;
-
-const CUSTOM_PROTOCOL = `
-
-你可以通过在回复末尾附带一个 \`\`\`board 代码块来操作左侧白板，代码块内是一个 JSON 数组，每个元素是一个操作对象。可用操作：
-- {"op":"add_markdown","id":"自拟短id","x":0,"y":0,"w":480,"h":320,"title":"标题","content":"Markdown 内容，公式用 $...$"}
-- {"op":"add_html","x":0,"y":0,"w":440,"h":500,"title":"互动：标题","content":"自包含互动 HTML 片段（内联 style/script，canvas/SVG/DOM，禁外部资源；滑杆/拖拽/点选/动画/小测验，带操作引导、即时数值反馈、引导问题和重置按钮）"}
-- {"op":"add_text","x":0,"y":0,"content":"手写便签文字","color":"#d64541","fontSize":20}
-- {"op":"add_image","x":0,"y":0,"w":420,"h":320,"url":"https://...","title":"说明"}
-- {"op":"add_document","x":0,"y":0,"w":520,"h":520,"title":"标题","content":"长篇 Markdown 文档"}
-- {"op":"draw_path","points":[{"x":0,"y":0},{"x":50,"y":30}],"color":"#1e3a5f"}
-- {"op":"draw_shape","shape":"line|rect|ellipse|arrow","x":0,"y":0,"w":200,"h":120,"x2":200,"y2":120,"color":"#1e3a5f","label":"可选标注"}
-- {"op":"annotate","shape":"ellipse|underline|arrow","x":0,"y":0,"w":200,"h":60,"label":"批注小字","color":"#d64541"}
-- {"op":"move","id":"元素id","x":0,"y":0} / {"op":"resize","id":"元素id","w":500,"h":400}
-- {"op":"update","id":"元素id","content":"新内容","title":"新标题"} / {"op":"delete","id":"元素id"}
-- {"op":"clear"} / {"op":"focus","x":0,"y":0,"w":600,"h":500}
-- {"op":"switch_board","board":"白板名"}（切换/新建白板，之后的操作落在那块上）
-规则：代码块只放 JSON 数组，不要注释；正文回复写在代码块之前，简短口语化；没有白板操作时就不写代码块。板书/文档/便签的 h 不用填，系统按内容自动定高。删改已有内容用 update/delete/move/resize + 元素清单里的真实 id，update 给完整新内容，不要另贴一张新的把旧的留下；用户批注/上传的内容没明确要求不要删。系统会校验落地：学生要求互动/板书/删改时必须真的发出对应操作，只在正文里说「已放到白板上/已删掉」不算完成，没落到会被打回重做。`;
 
 function clampOp(op: BoardOp): BoardOp | null {
 const num = (v: number | undefined, lo: number, hi: number) =>
@@ -214,6 +165,33 @@ const rows = await ctx
 .orderBy(desc(schema.messages.id))
 .limit(16);
 return rows.reverse();
+}
+
+const searchReqSchema = z.object({
+kind: z.enum(["web", "image"]),
+q: z.string().trim().min(1).max(100),
+});
+
+/** Pull a \`\`\`search fence (联网检索请求) out of a custom-API reply. */
+function parseSearchFence(text: string): { rest: string; searches: SearchReq[] } {
+const searches: SearchReq[] = [];
+const rest = text
+.replace(/```search\s*([\s\S]*?)```/g, (_m, body: string) => {
+try {
+const parsed: unknown = JSON.parse(body);
+if (Array.isArray(parsed)) {
+for (const item of parsed) {
+const c = searchReqSchema.safeParse(item);
+if (c.success) searches.push(c.data);
+}
+}
+} catch {
+// malformed search fence: ignore
+}
+return "";
+})
+.trim();
+return { rest, searches: searches.slice(0, 3) };
 }
 
 export const Actions = {
@@ -633,15 +611,20 @@ image_url: { url: `data:${img.mimeType || "image/jpeg"};base64,${img.dataBase64}
 } else {
 msgs.push({ role: "user", content: userTurn});
 }
+type ApiMsg = {
+content?: string | null;
+tool_calls?: { function?: { name?: string; arguments?: string}}[];
+};
+const callModel = async (messages: ChatMsg[]): Promise<ApiMsg | undefined> => {
 let res: Response;
 try {
 res = await fetch(`${base}/chat/completions`, {
 method: "POST",
 headers,
 body: JSON.stringify({
-model: args.config.model,
-messages: msgs,
-temperature: args.config.temperature?? 0.7,
+model: args.config!.model,
+messages,
+temperature: args.config!.temperature?? 0.7,
 }),
 signal: AbortSignal.timeout(180000),
 });
@@ -654,21 +637,27 @@ const text = await res.text();
 if (!res.ok) {
 throw new Error(`自定义 API 返回 ${res.status}：${text.slice(0, 300)}`);
 }
-let data: {
-choices?: {
-message?: {
-content?: string | null;
-tool_calls?: { function?: { name?: string; arguments?: string}}[];
-};
-}[];
-};
+let data: { choices?: { message?: ApiMsg }[] };
 try {
 data = JSON.parse(text) as typeof data;
 } catch {
 throw new Error("自定义 API 返回的不是 OpenAI 兼容格式");
 }
-const msg = data.choices?.[0]?.message;
-const parsed = parseBoardFence(msg?.content?? "");
+return data.choices?.[0]?.message;
+};
+let msg = await callModel(msgs);
+// 联网检索：模型本轮若只发了 search 代码块，就替它查，再让它基于结果正式回复（最多一轮）。
+const firstSearch = parseSearchFence(msg?.content ?? "");
+if (firstSearch.searches.length) {
+const found = await runSearches(firstSearch.searches);
+msgs.push({ role: "assistant", content: msg?.content ?? "" });
+msgs.push({
+role: "user",
+content: `【联网检索结果·系统自动附上，不是学生的话】\n${found}\n\n现在请基于这些结果正式回复学生（对话 + 需要的白板操作）。这一轮不要再发 search 代码块。`,
+});
+msg = await callModel(msgs);
+}
+const parsed = parseBoardFence(parseSearchFence(msg?.content?? "").rest);
 reply = parsed.reply;
 ops = parsed.ops;
 for (const call of msg?.tool_calls?? []) {
@@ -693,7 +682,7 @@ const prompt = [
 transcript? `\n${transcript}`: "",
 userTurn,
 args.images.length? "（学生附了图片，图片内容见附件，先看清题目再讲）": "",
-"请回复学生，并在白板上完成需要的板书/画图/批注操作。对话回复简短口语化，长推导放白板。",
+"请像老师一样回复学生。只有这一轮确实需要时才操作白板（见系统提示里「先判断」一节），不需要就让 boardOps 为空数组，正常对话，不必刻意写短。",
 ]
 .filter(Boolean)
 .join("\n\n");
@@ -704,17 +693,33 @@ dataBase64: i.dataBase64,
 mimeType: i.mimeType as "image/jpeg" | "image/png",
 caption: "学生上传的题目图片",
 }));
-const out = await ctx.inference.complete(prompt, {
-schema: z.object({
-reply: z.string().describe("对话区回复，简短口语化，像老师站在白板边说话"),
+const replySchema = z.object({
+reply: z.string().describe("对话区回复，像老师站在白板边说话；闲聊/简单问答正常写完整，不必硬压短"),
 boardOps: z
 .array(boardOpSchema)
-.describe("要在白板上执行的操作列表，按顺序执行；不需要动白板时给空数组"),
-}),
+.describe("要在白板上执行的操作列表，按顺序执行；这一轮不需要动白板时给空数组（大多数闲聊、简短问答都应如此）"),
+});
+const searchableSchema = replySchema.extend({
+searches: z
+.array(searchReqSchema)
+.max(3)
+.optional()
+.describe("需要联网查资料（kind=web）或找真实图片（kind=image，检索词优先英文）时填这里：此时 reply 写一句过渡语、boardOps 给空数组，系统检索后会再请你正式回复。不需要联网就不填。"),
+});
+const completeOpts = {
 system: TEACHING_STYLE,
 images: images.length? images: undefined,
 timeout_secs: 240,
-});
+};
+const out: z.infer<typeof replySchema> = await (async () => {
+const first = await ctx.inference.complete(prompt, { schema: searchableSchema, ...completeOpts });
+if (!first.searches?.length) return first;
+const found = await runSearches(first.searches);
+return ctx.inference.complete(
+`${prompt}\n\n【联网检索结果·系统自动附上，不是学生的话】\n${found}\n\n现在请基于这些结果正式回复学生（对话 + 需要的白板操作）。`,
+{ schema: replySchema, ...completeOpts },
+);
+})();
 reply = out.reply;
 ops = out.boardOps
 .map(clampOp)

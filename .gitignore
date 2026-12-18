@@ -5,3 +5,4 @@ app.db
 .space-build/
 audits/
 client/dist-cvm/
+*.tsbuildinfo*
